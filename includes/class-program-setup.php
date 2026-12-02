@@ -1908,8 +1908,8 @@ class TeamOversight_Program_Setup {
      * The Standard price box (1.86.0, club 4): prices[0], the price every
      * new session starts at. 1.99.5: saving it also moves every session
      * from today on that follows it (process_post()), and the box says, read
-     * only, how many follow it, how many have their own price and, when any
-     * that follows is at another price, that a save updates them.
+     * only, how many follow it, then, when any that follows is at another
+     * price, that a save updates them, then how many have their own price.
      */
     private static function box_price($key, array $setup, $rev) {
         $value = !empty($setup['prices']) ? (string) $setup['prices'][0] : '';
@@ -1933,14 +1933,12 @@ class TeamOversight_Program_Setup {
             return '';
         }
         if ($follow === 0) {
-            $text = 'No session from today on follows the standard price';
+            $text = 'No session from today on follows the standard price.';
         } else {
-            $text = $follow . ' session' . ($follow === 1 ? ' from today on follows' : 's from today on follow') . ' the standard price';
+            $text = $follow . ' session' . ($follow === 1 ? ' from today on follows' : 's from today on follow') . ' the standard price.';
         }
-        if ($own > 0) {
-            $text .= '; ' . $own . ($own === 1 ? ' has its own price' : ' have their own price');
-        }
-        $text .= '.';
+        // 1.99.5 review: the catch-up sentence comes straight after the sessions it is about, and
+        // the own-price count after it, so "them" can't be read as the sessions with their own price.
         $behind = intval($c['behind']);
         if ($behind > 0 && $c['standard'] !== null) {
             $price = '$' . self::cents_text($c['standard']);
@@ -1949,6 +1947,9 @@ class TeamOversight_Program_Setup {
             } else {
                 $text .= ' ' . $behind . ' of them ' . ($behind === 1 ? 'is' : 'are') . ' still at an older price: save to update ' . ($behind === 1 ? 'it' : 'them') . ' to ' . $price . '.';
             }
+        }
+        if ($own > 0) {
+            $text .= ' ' . $own . ($own === 1 ? ' session has its own price.' : ' sessions have their own price.');
         }
         return '<p class="murvc-setup-note" id="murvc-price-sessions">' . esc_html($text) . '</p>';
     }

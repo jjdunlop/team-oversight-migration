@@ -309,6 +309,7 @@ class TeamOversight_Program_Sessions {
             'series' => self::META_SERIES,
             'stock' => '_stock',
             'price' => '_regular_price',
+            'sale_price' => '_sale_price',
             'own_price' => self::META_OWN_PRICE,
             'date_label' => 'attribute_date',
             'time_label' => 'attribute_time',
@@ -348,6 +349,7 @@ class TeamOversight_Program_Sessions {
                 'series' => $row->series !== null ? (string) $row->series : '',
                 'stock' => $stock,
                 'price' => $row->price !== null ? (string) $row->price : '',
+                'sale_price' => $row->sale_price !== null ? trim((string) $row->sale_price) : '',
                 'own_price' => $row->own_price !== null && trim((string) $row->own_price) === '1',
                 'date_label' => $row->date_label !== null ? (string) $row->date_label : '',
                 'time_label' => $row->time_label !== null ? (string) $row->time_label : '',
@@ -853,7 +855,6 @@ class TeamOversight_Program_Sessions {
             return array(null, array('That product has no season year, so no sessions can be added to it.'));
         }
 
-        $setup = TeamOversight_Program_Setup::get($key);
         $errors = array();
 
         // Day: any day of the week (club 4: D10's committee-allowed days dropped).
@@ -944,10 +945,13 @@ class TeamOversight_Program_Sessions {
 
         // Price (C8, D9): the standard price (prices[0]); only the committee may give these sessions
         // another one (blank = the standard price). Anyone else's posted price is ignored.
-        $standard = !empty($setup['prices']) ? (string) $setup['prices'][0] : '';
-        $standard_cents = $standard !== '' ? TeamOversight_Program_Setup::money_cents($standard) : null;
+        // 1.99.5 review: the standard price read fresh, never a cached copy, the way create_series()
+        // reads it again inside the product's lock, so a preview and its Create agree on it.
+        list($read, $standard_cents) = self::fresh_standard_cents($key);
         $price = '';
-        if ($standard_cents === null) {
+        if (!$read) {
+            $errors[] = 'The setup couldn\'t be read. Try again.';
+        } elseif ($standard_cents === null) {
             $errors[] = 'The committee hasn\'t set the standard price yet (the Setup tab).';
         } else {
             $price = TeamOversight_Program_Setup::cents_text($standard_cents);
@@ -1121,7 +1125,8 @@ class TeamOversight_Program_Sessions {
     /**
      * Design 4.2 Create, its steps exactly: the checks (the stored input
      * checked again, B26), the product's session lock, the children read
-     * once inside it, the fingerprint, then one variation per new pair, the
+     * once inside it, the standard price read again inside it (1.99.5
+     * review), the fingerprint, then one variation per new pair, the
      * parent's options rebuilt from what exists, one log line. Returns
      * array(ok, message, step).
      */
@@ -1161,6 +1166,16 @@ class TeamOversight_Program_Sessions {
             $create = $outcome['create'];
             if (empty($create)) {
                 return array('ok' => false, 'message' => 'Nothing new to create: every session in this series is already there.', 'step' => 'preview');
+            }
+            // 1.99.5 review: a Standard price save that moved the following sessions while this
+            // waited for the lock leaves the series' price and own-price decision behind it, so read
+            // the standard price again, fresh, and refuse when it moved.
+            list($read, $standard_now) = self::fresh_standard_cents($key);
+            if (!$read) {
+                return array('ok' => false, 'message' => 'The setup couldn\'t be read, so nothing was added. Try again.', 'step' => 'preview');
+            }
+            if ($standard_now === null || $standard_now !== TeamOversight_Program_Setup::money_cents((string) $series['standard'])) {
+                return array('ok' => false, 'message' => 'The standard price changed since your preview. Check the new preview.', 'step' => 'preview');
             }
             $expected = self::fingerprint($pid, $create, $series['price'], $series['times']);
             if (!is_string($posted_fingerprint) || !hash_equals($expected, $posted_fingerprint)) {
@@ -2532,6 +2547,7 @@ class TeamOversight_Program_Sessions {
         $awaiting = isset($counts[$row['id']]) ? intval($counts[$row['id']]['awaiting']) : 0;
         $open = ($row['state'] === '' && $row['status'] === 'publish' && !$past);
         $left = '—';
+        $variation = null;
         if ($open && $row['stock'] !== null) {
             $held = 0;
             if (function_exists('wc_get_held_stock_quantity')) {
@@ -2557,6 +2573,16 @@ class TeamOversight_Program_Sessions {
         $price = $row['price'] !== '' ? esc_html(self::money($row['price'])) : '—';
         if (!empty($row['own_price'])) {
             $price .= '<br><span class="murvc-st-note">own price</span>';
+        }
+        // 1.99.5 review: a sale price set in WooCommerce is what the Book page and the cart charge
+        // while it runs, so it shows under the regular price (the object only for such a row).
+        if (isset($row['sale_price']) && $row['sale_price'] !== '') {
+            if (!$variation) {
+                $variation = wc_get_product($row['id']);
+            }
+            if ($variation instanceof WC_Product && $variation->is_on_sale('edit')) {
+                $price .= '<br><span class="murvc-st-note">' . esc_html('on sale at ' . self::money((string) $variation->get_sale_price('edit'))) . '</span>';
+            }
         }
         $html = '<tr>';
         if ($admin) {
