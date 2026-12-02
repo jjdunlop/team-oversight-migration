@@ -1453,6 +1453,20 @@ class TeamOversight_Program_Setup {
             $out['ok'] = !empty($result['ok']);
             $out['messages'] = $out['ok'] ? array('Saved.') : $result['errors'];
             $out['notes'] = ($out['ok'] && !empty($result['notes'])) ? $result['notes'] : array();
+            // 1.99.5 (club request, 2 Dec 2026): every save of the Standard price box, the same price
+            // included (so saving again catches sessions up), moves the sessions that follow it.
+            if ($out['ok'] && $box === 'price' && class_exists('TeamOversight_Program_Sessions')) {
+                $applied = TeamOversight_Program_Sessions::apply_standard_price($key, $user_id);
+                if (!empty($applied['ok'])) {
+                    foreach ((array) $applied['lines'] as $line) {
+                        $out['messages'][] = (string) $line;
+                    }
+                } elseif ($applied['message'] === TeamOversight_Program_Sessions::LOCK_BUSY) {
+                    $out['messages'][] = 'The sessions weren\'t updated: someone else is changing them. Save the standard price again in a minute.';
+                } else {
+                    $out['messages'][] = 'The sessions weren\'t updated. ' . $applied['message'] . ' Save the standard price again.';
+                }
+            }
             // B17: sold individually follows max_places (checked on every Booking save,
             // written only where it differs, so a save that missed a lock heals).
             if ($out['ok'] && $box === 'booking') {
@@ -1890,14 +1904,53 @@ class TeamOversight_Program_Setup {
         return $out;
     }
 
-    /** The Standard price box (1.86.0, club 4): prices[0], the price every new session starts at. */
+    /**
+     * The Standard price box (1.86.0, club 4): prices[0], the price every
+     * new session starts at. 1.99.5: saving it also moves every session
+     * from today on that follows it (process_post()), and the box says, read
+     * only, how many follow it, how many have their own price and, when any
+     * that follows is at another price, that a save updates them.
+     */
     private static function box_price($key, array $setup, $rev) {
         $value = !empty($setup['prices']) ? (string) $setup['prices'][0] : '';
         return '<div class="murvc-setup-box" id="price"><h2>Standard price</h2>' . self::form_open($key, 'box', 'price', $rev)
             . '<table class="murvc-setup-rows"><tbody>'
             . self::field_row('<label for="murvc-standard-price">Standard price (incl. GST)</label>', '$<input type="text" inputmode="decimal" name="standard_price" id="murvc-standard-price" value="' . esc_attr($value) . '" size="8">',
-                'Every new session starts at this price. Only the committee can give a session a different price, on the Sessions tab.')
-            . '</tbody></table><p><button type="submit" class="button button-primary">Save standard price</button></p></form></div>';
+                'Every new session starts at this price, and saving it updates every session from today on that follows it. A session given its own price on the Sessions tab keeps it.')
+            . '</tbody></table>' . self::price_sessions_note($key)
+            . '<p><button type="submit" class="button button-primary">Save standard price</button></p></form></div>';
+    }
+
+    /** 1.99.5: the Standard price box's read-only sentences about the sessions from today on ('' when there are none). */
+    private static function price_sessions_note($key) {
+        if (!class_exists('TeamOversight_Program_Sessions')) {
+            return '';
+        }
+        $c = TeamOversight_Program_Sessions::standard_price_counts($key);
+        $follow = intval($c['follow']);
+        $own = intval($c['own']);
+        if ($follow === 0 && $own === 0) {
+            return '';
+        }
+        if ($follow === 0) {
+            $text = 'No session from today on follows the standard price';
+        } else {
+            $text = $follow . ' session' . ($follow === 1 ? ' from today on follows' : 's from today on follow') . ' the standard price';
+        }
+        if ($own > 0) {
+            $text .= '; ' . $own . ($own === 1 ? ' has its own price' : ' have their own price');
+        }
+        $text .= '.';
+        $behind = intval($c['behind']);
+        if ($behind > 0 && $c['standard'] !== null) {
+            $price = '$' . self::cents_text($c['standard']);
+            if ($follow === 1) {
+                $text .= ' It is still at an older price: save to update it to ' . $price . '.';
+            } else {
+                $text .= ' ' . $behind . ' of them ' . ($behind === 1 ? 'is' : 'are') . ' still at an older price: save to update ' . ($behind === 1 ? 'it' : 'them') . ' to ' . $price . '.';
+            }
+        }
+        return '<p class="murvc-setup-note" id="murvc-price-sessions">' . esc_html($text) . '</p>';
     }
 
     private static function box_tiers($key, array $setup, $rev) {

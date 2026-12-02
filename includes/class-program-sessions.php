@@ -78,6 +78,14 @@ class TeamOversight_Program_Sessions {
     const META_SERIES = '_murvc_session_series';
     /** 1.86.0 (club 4): the session's end (HH:MM); an older session's end is read from its time label. */
     const META_END = '_murvc_session_end';
+    /**
+     * 1.99.5 (club request, 2 Dec 2026): '1' = the session has its own
+     * price (made or changed to a price other than the standard price);
+     * absent or anything else = it follows the standard price, so a save of
+     * the Standard price box moves it (apply_standard_price()). Every
+     * session made before 1.99.5 follows: nothing is written at load.
+     */
+    const META_OWN_PRICE = '_murvc_session_own_price';
 
     const LOCK_BUSY = 'Someone else is changing these sessions. Try again in a minute.';
     const NOT_OURS = 'That session isn\'t one of this program\'s.';
@@ -280,8 +288,9 @@ class TeamOversight_Program_Sessions {
      * 3a). Returns variation id => array(id, status, menu_order, date, slot,
      * end (1.86.0, '' for an older session: see session_end()), capacity,
      * state, cancelled_on, cancel_reason, series, stock (int or null),
-     * price, date_label, time_label). A row with no session date is kept:
-     * the generator ignores it, the guard does not.
+     * price, own_price (1.99.5: true only when META_OWN_PRICE is '1'),
+     * date_label, time_label). A row with no session date is kept: the
+     * generator ignores it, the guard does not.
      */
     public static function children($product_id) {
         global $wpdb;
@@ -300,6 +309,7 @@ class TeamOversight_Program_Sessions {
             'series' => self::META_SERIES,
             'stock' => '_stock',
             'price' => '_regular_price',
+            'own_price' => self::META_OWN_PRICE,
             'date_label' => 'attribute_date',
             'time_label' => 'attribute_time',
         );
@@ -338,6 +348,7 @@ class TeamOversight_Program_Sessions {
                 'series' => $row->series !== null ? (string) $row->series : '',
                 'stock' => $stock,
                 'price' => $row->price !== null ? (string) $row->price : '',
+                'own_price' => $row->own_price !== null && trim((string) $row->own_price) === '1',
                 'date_label' => $row->date_label !== null ? (string) $row->date_label : '',
                 'time_label' => $row->time_label !== null ? (string) $row->time_label : '',
             );
@@ -1159,6 +1170,8 @@ class TeamOversight_Program_Sessions {
             // C11: each session's label, end and places come from the series' own times (1.86.0: never the setup).
             $index = array_flip(array_values($series['slots']));
             $token = wp_generate_password(12, false);
+            // 1.99.5: a session made at any price but the standard price (in cents, at the time) has its own price.
+            $own = self::own_price_series($series);
             foreach ($create as $pair) {
                 list($ymd, $start) = $pair;
                 $end = $series['times'][$start]['end'];
@@ -1180,6 +1193,9 @@ class TeamOversight_Program_Sessions {
                     $variation->update_meta_data(self::META_CAPACITY, $places);
                     $variation->update_meta_data(self::META_STATE, '');
                     $variation->update_meta_data(self::META_SERIES, $token);
+                    if ($own) {
+                        $variation->update_meta_data(self::META_OWN_PRICE, '1');
+                    }
                     if (intval($variation->save()) <= 0) {
                         break;
                     }
@@ -1225,9 +1241,26 @@ class TeamOversight_Program_Sessions {
         }
         if ($made === $total) {
             delete_transient(self::series_transient($user_id, $key));
-            return array('ok' => true, 'message' => 'Added ' . $made . ' session' . ($made === 1 ? '' : 's') . '.', 'step' => '');
+            $done = 'Added ' . $made . ' session' . ($made === 1 ? '' : 's') . '.';
+            if (self::own_price_series($series)) {
+                $done = 'Added ' . $made . ' session' . ($made === 1 ? '' : 's') . ' at ' . self::money($series['price']) . ', '
+                    . ($made === 1 ? 'its own price: a change to the standard price leaves it alone.' : 'their own price: a change to the standard price leaves them alone.');
+            }
+            return array('ok' => true, 'message' => $done, 'step' => '');
         }
         return array('ok' => false, 'message' => 'Added ' . $made . ' of ' . $total . ' sessions; the rest could not be saved. Run it again to add the rest.', 'step' => 'preview');
+    }
+
+    /**
+     * 1.99.5: whether a series' sessions get their own price: true when its
+     * price differs in cents from the standard price it was checked against
+     * (a blank price, or one typed equal to the standard, follows it).
+     */
+    private static function own_price_series(array $series) {
+        $standard = isset($series['standard']) ? (string) $series['standard'] : '';
+        $standard_cents = $standard !== '' ? TeamOversight_Program_Setup::money_cents($standard) : null;
+        $price_cents = TeamOversight_Program_Setup::money_cents(isset($series['price']) ? (string) $series['price'] : '');
+        return $standard_cents === null || $price_cents !== $standard_cents;
     }
 
     /**
@@ -1583,7 +1616,9 @@ class TeamOversight_Program_Sessions {
      * price of each picked open session from today on becomes the price
      * typed (1.86.0, C8: any price from $1.00 to $500.00; the approved
      * list is gone); any other pick refuses the whole change. Paid lines
-     * keep what they paid.
+     * keep what they paid. 1.99.5: the standard price (read fresh inside
+     * the locks) makes the sessions follow it again (META_OWN_PRICE
+     * removed); any other price is their own (META_OWN_PRICE '1').
      */
     public static function change_price($key, array $variation_ids, $price, $user_id) {
         $key = (string) $key;
@@ -1613,7 +1648,11 @@ class TeamOversight_Program_Sessions {
         }
         $changed = array();
         $old_prices = array();
+        $own = true;
         try {
+            // 1.99.5: the standard price as stored now; a price equal to it in cents follows it.
+            list($read, $standard_cents) = self::fresh_standard_cents($key);
+            $own = !$read || $standard_cents === null || $standard_cents !== $cents;
             $rows = array();
             foreach ($by_parent as $parent => $vids) {
                 $children = self::children($parent);
@@ -1635,6 +1674,11 @@ class TeamOversight_Program_Sessions {
                 }
                 $old_prices[] = (string) $variation->get_regular_price('edit');
                 $variation->set_regular_price($approved);
+                if ($own) {
+                    $variation->update_meta_data(self::META_OWN_PRICE, '1');
+                } else {
+                    $variation->delete_meta_data(self::META_OWN_PRICE);
+                }
                 $variation->save();
                 $changed[] = $row['date'];
             }
@@ -1658,8 +1702,201 @@ class TeamOversight_Program_Sessions {
         $old_text = count($old) === 1 ? self::money((string) key($old)) : 'various';
         $n = count($changed);
         self::log(self::program_label($key) . ': price of ' . $n . ' session' . ($n === 1 ? '' : 's') . ' ' . $old_text . ' -> ' . self::money($approved)
-            . ' (' . self::date_label(min($changed)) . ($n > 1 ? ' to ' . self::date_label(max($changed)) : '') . ').');
-        return array('ok' => true, 'message' => 'The price of ' . $n . ' session' . ($n === 1 ? ' is' : 's is') . ' now ' . self::money($approved) . '.');
+            . ' (' . self::date_label(min($changed)) . ($n > 1 ? ' to ' . self::date_label(max($changed)) : '') . ')'
+            . ($own ? ', their own price.' : ', the standard price: they follow it again.'));
+        $message = 'The price of ' . $n . ' session' . ($n === 1 ? ' is' : 's is') . ' now ' . self::money($approved) . ', ';
+        if ($own) {
+            $message .= $n === 1 ? 'its own price: a change to the standard price leaves it alone.' : 'their own price: a change to the standard price leaves them alone.';
+        } else {
+            $message .= $n === 1 ? 'the standard price, so it follows it again.' : 'the standard price, so they follow it again.';
+        }
+        return array('ok' => true, 'message' => $message);
+    }
+
+    /**
+     * 1.99.5: the program's standard price (prices[0]) as stored now, read
+     * straight from the database (TeamOversight_Program_Setup::flush_cache()
+     * then read_option_fresh(), never a cached copy), so a writer inside the
+     * session locks sees the last save. array(read, cents): read is false
+     * when the row couldn't be read; cents is null when no standard price
+     * is set.
+     */
+    private static function fresh_standard_cents($key) {
+        TeamOversight_Program_Setup::flush_cache();
+        $all = TeamOversight_Program_Setup::read_option_fresh(TeamOversight_Program_Setup::OPTION);
+        if ($all === null) {
+            return array(false, null);
+        }
+        $key = (string) $key;
+        if (!isset($all[$key]) || !is_array($all[$key])) {
+            return array(true, null);
+        }
+        list($clean) = TeamOversight_Program_Setup::validate($key, $all[$key], false);
+        if (empty($clean['prices']) || !is_array($clean['prices'])) {
+            return array(true, null);
+        }
+        return array(true, TeamOversight_Program_Setup::money_cents((string) reset($clean['prices'])));
+    }
+
+    /**
+     * 1.99.5 (club request, 2 Dec 2026): a save of the Standard price box
+     * moves every session that follows the standard price. Administrators
+     * only. The program's dated current product and its prepared product,
+     * whichever exist (a legacy or month current product is never touched),
+     * under their session locks (LOCK_BUSY when not granted); inside them
+     * the standard price read fresh and children() read once. A session
+     * changes when it has a date, is not in the Bin, is not past, follows
+     * the standard price and its regular price differs from it in cents,
+     * whatever its state (a closed or cancelled one can be reopened). Only
+     * the regular price is set, through the variation: never a sale price,
+     * an order, a cart or a past session. One program_sessions line per
+     * product that changed. Returns array(ok, changed, own (sessions from
+     * today on left alone because they have their own price), message,
+     * lines (the message's sentences)).
+     */
+    public static function apply_standard_price($key, $user_id) {
+        $key = (string) $key;
+        $out = array('ok' => false, 'changed' => 0, 'own' => 0, 'message' => '', 'lines' => array());
+        if (!user_can(intval($user_id), 'manage_options')) {
+            $out['message'] = 'Only the committee can change prices.';
+            return $out;
+        }
+        if ($key === '' || !is_array(TeamOversight_Programs::get_program($key))) {
+            $out['message'] = 'That program isn\'t configured.';
+            return $out;
+        }
+        $pids = array();
+        foreach (array(self::target_product($key, 'current'), self::target_product($key, 'prepared')) as $pid) {
+            if ($pid > 0 && !in_array($pid, $pids, true)) {
+                $pids[] = $pid;
+            }
+        }
+        if (empty($pids)) {
+            $out['ok'] = true;
+            return $out;
+        }
+        $held = self::take_locks($pids);
+        if ($held === null) {
+            $out['message'] = self::LOCK_BUSY;
+            return $out;
+        }
+        $changes = array();
+        $own = 0;
+        $standard = '';
+        $read = false;
+        try {
+            list($read, $cents) = self::fresh_standard_cents($key);
+            if ($read && $cents !== null) {
+                $standard = TeamOversight_Program_Setup::cents_text($cents);
+                foreach ($pids as $pid) {
+                    foreach (self::children($pid) as $row) {
+                        if ($row['date'] === '' || $row['status'] === 'trash' || self::is_past($row)) {
+                            continue;
+                        }
+                        if ($row['own_price']) {
+                            $own++;
+                            continue;
+                        }
+                        if (TeamOversight_Program_Setup::money_cents($row['price']) === $cents) {
+                            continue;
+                        }
+                        $variation = self::fresh_variation($row['id']);
+                        if (!$variation) {
+                            continue;
+                        }
+                        $old = (string) $variation->get_regular_price('edit');
+                        $variation->set_regular_price($standard);
+                        $variation->save();
+                        $changes[$pid][] = array('date' => $row['date'], 'old' => $old);
+                    }
+                    if (!empty($changes[$pid])) {
+                        if (class_exists('WC_Product_Variable')) {
+                            WC_Product_Variable::sync($pid);
+                        }
+                        wc_delete_product_transients($pid);
+                    }
+                }
+            }
+        } finally {
+            self::release_locks($held);
+            if (class_exists('TeamOversight_Program_Booking')) {
+                TeamOversight_Program_Booking::flush_cache();
+            }
+            self::flush_cache();
+        }
+        if (!$read) {
+            $out['message'] = 'The setup couldn\'t be read.';
+            return $out;
+        }
+        $out['ok'] = true;
+        $out['own'] = $own;
+        if ($standard === '') {
+            return $out;
+        }
+        $dates = array();
+        foreach ($changes as $pid => $list) {
+            $olds = array();
+            $pid_dates = array();
+            foreach ($list as $change) {
+                $olds[] = $change['old'] !== '' ? self::money($change['old']) : 'no price';
+                $pid_dates[] = $change['date'];
+                $dates[] = $change['date'];
+            }
+            $olds = array_count_values($olds);
+            arsort($olds);
+            $n = count($list);
+            self::log(self::program_label($key, $pid) . ': price of ' . $n . ' session' . ($n === 1 ? '' : 's') . ' that follow the standard price '
+                . implode(', ', array_keys($olds)) . ' -> ' . self::money($standard)
+                . ' (' . self::date_label(min($pid_dates)) . ($n > 1 ? ' to ' . self::date_label(max($pid_dates)) : '') . ').');
+        }
+        $changed = count($dates);
+        $out['changed'] = $changed;
+        if ($changed === 1) {
+            $out['lines'][] = 'The session on ' . self::date_label($dates[0]) . ' is now ' . self::money($standard) . '.';
+        } elseif ($changed > 1) {
+            $out['lines'][] = $changed . ' sessions from ' . self::date_label(min($dates)) . ' are now ' . self::money($standard) . '.';
+        }
+        if ($own > 0) {
+            $out['lines'][] = $own === 1 ? '1 session with its own price kept it.' : $own . ' sessions with their own price kept it.';
+        }
+        $out['message'] = implode(' ', $out['lines']);
+        return $out;
+    }
+
+    /**
+     * 1.99.5: the Standard price box's read-only counts. Sessions from today
+     * on (a date, not in the Bin, not past) of the program's dated current
+     * and prepared products: array(follow, own, behind (following sessions
+     * whose price differs from the standard price in cents), standard (the
+     * stored prices[0] as cents, or null)). Reads only.
+     */
+    public static function standard_price_counts($key) {
+        $key = (string) $key;
+        $setup = TeamOversight_Program_Setup::get($key);
+        $cents = !empty($setup['prices']) ? TeamOversight_Program_Setup::money_cents((string) $setup['prices'][0]) : null;
+        $out = array('follow' => 0, 'own' => 0, 'behind' => 0, 'standard' => $cents);
+        $pids = array();
+        foreach (array(self::target_product($key, 'current'), self::target_product($key, 'prepared')) as $pid) {
+            if ($pid > 0 && !in_array($pid, $pids, true)) {
+                $pids[] = $pid;
+            }
+        }
+        foreach ($pids as $pid) {
+            foreach (self::children($pid) as $row) {
+                if ($row['date'] === '' || $row['status'] === 'trash' || self::is_past($row)) {
+                    continue;
+                }
+                if ($row['own_price']) {
+                    $out['own']++;
+                    continue;
+                }
+                $out['follow']++;
+                if ($cents !== null && TeamOversight_Program_Setup::money_cents($row['price']) !== $cents) {
+                    $out['behind']++;
+                }
+            }
+        }
+        return $out;
     }
 
     // ------------------------------------------------------------------
@@ -2204,9 +2441,9 @@ class TeamOversight_Program_Sessions {
             $setup = TeamOversight_Program_Setup::get($key);
             $standard = !empty($setup['prices']) ? (string) $setup['prices'][0] : '';
             $out .= self::form_open($key, $context, $base_url, 'price', ' id="murvc-price-form" class="murvc-st-box"')
-                . '<p><strong>Change price</strong> (committee only): tick open sessions from today on above, then type their new price, including GST. Paid bookings keep what they paid.</p>'
+                . '<p><strong>Change price</strong> (committee only): tick open sessions from today on above, then type their new price, including GST. Paid bookings keep what they paid. Any price but the standard price is the session\'s own, and a change to the standard price leaves it alone.</p>'
                 . '<p><label>New price $<input type="text" inputmode="decimal" name="price" size="8" value="' . esc_attr($standard) . '"></label> <button type="submit" class="button">Change price of the ticked sessions</button>'
-                . ($standard !== '' ? ' <span class="murvc-st-note">' . esc_html('The standard price is ' . self::money($standard) . '.') . '</span>' : '') . '</p></form>';
+                . ($standard !== '' ? ' <span class="murvc-st-note">' . esc_html('The standard price is ' . self::money($standard) . ': type it to make the ticked sessions follow it again.') . '</span>' : '') . '</p></form>';
         }
         $hold = intval(get_option('woocommerce_hold_stock_minutes', 60));
         $out .= '<p class="murvc-st-note">Places held by checkouts in progress come back within ' . ($hold > 0 ? $hold : 60) . ' minutes if not paid. A new unpaid order can take a few minutes to show here.</p>';
@@ -2226,16 +2463,9 @@ class TeamOversight_Program_Sessions {
             $c = strcmp($a['date'], $b['date']);
             return $c !== 0 ? $c : strcmp($a['slot'], $b['slot']);
         });
-        $prices = array();
-        foreach ($sessions as $row) {
-            $prices[] = $row['price'];
-        }
-        $common = '';
-        if (!empty($prices)) {
-            $counted = array_count_values($prices);
-            arsort($counted);
-            $common = (string) key($counted);
-        }
+        // 1.99.5: the line above the table is the standard price (prices[0]); each row shows its own price.
+        $setup = TeamOversight_Program_Setup::get($key);
+        $standard = !empty($setup['prices']) ? (string) $setup['prices'][0] : '';
         $counts = self::line_counts($pid);
         $today = current_time('Y-m-d');
         $selling = self::selling($key) && self::target_product($key, 'current') === intval($pid);
@@ -2244,7 +2474,7 @@ class TeamOversight_Program_Sessions {
         if ($note !== '') {
             $out .= '<p class="murvc-st-note">' . esc_html($note) . '</p>';
         }
-        $out .= '<p>' . ($common !== '' ? 'Each session: <strong>' . esc_html(self::money($common)) . '</strong>. ' : '');
+        $out .= '<p>' . ($standard !== '' ? 'Standard price: <strong>' . esc_html(self::money($standard)) . '</strong>. ' : '');
         if ($writer) {
             $add = add_query_arg(array('step' => 'form', 'season' => ($pid === self::target_product($key, 'prepared') ? 'prepared' : 'current')), $base_url);
             $out .= '<a class="button" href="' . esc_url($add) . '">Add sessions</a>';
@@ -2264,7 +2494,7 @@ class TeamOversight_Program_Sessions {
             }
         }
         $any_price_row = false;
-        $columns = '<tr>' . ($admin ? '<th><span class="screen-reader-text">Pick</span></th>' : '') . '<th>Date</th><th>Time</th><th>Places</th><th>Booked</th><th>Awaiting payment</th><th>Left</th><th>State</th>' . ($writer ? '<th></th>' : '') . '</tr>';
+        $columns = '<tr>' . ($admin ? '<th><span class="screen-reader-text">Pick</span></th>' : '') . '<th>Date</th><th>Time</th><th>Price</th><th>Places</th><th>Booked</th><th>Awaiting payment</th><th>Left</th><th>State</th>' . ($writer ? '<th></th>' : '') . '</tr>';
         $groups = array();
         foreach ($upcoming as $row) {
             $groups[substr($row['date'], 0, 7)][] = $row;
@@ -2280,7 +2510,7 @@ class TeamOversight_Program_Sessions {
             $out .= '<h4>' . esc_html(gmdate('F Y', gmmktime(0, 0, 0, intval(substr($ym, 5, 2)), 1, intval(substr($ym, 0, 4))))) . ($is_past_group ? ' (past)' : '') . '</h4>';
             $out .= '<table class="murvc-st"><thead>' . $columns . '</thead><tbody>';
             foreach ($rows as $row) {
-                list($row_html, $pickable) = self::render_row($key, $context, $base_url, $writer, $admin, $row, $counts, $common, $selling);
+                list($row_html, $pickable) = self::render_row($key, $context, $base_url, $writer, $admin, $row, $counts, $selling);
                 $out .= $row_html;
                 $any_price_row = $any_price_row || $pickable;
             }
@@ -2295,8 +2525,8 @@ class TeamOversight_Program_Sessions {
         return array($out, $any_price_row);
     }
 
-    /** One row of the list: array(html, pickable for the price box). */
-    private static function render_row($key, $context, $base_url, $writer, $admin, array $row, array $counts, $common, $selling) {
+    /** One row of the list: array(html, pickable for the price box). 1.99.5: the Price column (the price, "own price" under a flagged one). */
+    private static function render_row($key, $context, $base_url, $writer, $admin, array $row, array $counts, $selling) {
         $past = self::is_past($row);
         $booked = isset($counts[$row['id']]) ? intval($counts[$row['id']]['booked']) : 0;
         $awaiting = isset($counts[$row['id']]) ? intval($counts[$row['id']]['awaiting']) : 0;
@@ -2324,13 +2554,17 @@ class TeamOversight_Program_Sessions {
             $state = $selling ? 'On sale' : 'Not on sale yet';
         }
         $time = $row['time_label'] !== '' ? $row['time_label'] : self::time_label($row['slot']);
-        $price_note = ($row['price'] !== '' && $row['price'] !== $common) ? ' <span class="murvc-st-note">' . esc_html(self::money($row['price'])) . '</span>' : '';
+        $price = $row['price'] !== '' ? esc_html(self::money($row['price'])) : '—';
+        if (!empty($row['own_price'])) {
+            $price .= '<br><span class="murvc-st-note">own price</span>';
+        }
         $html = '<tr>';
         if ($admin) {
             $html .= '<td>' . ($open ? '<input type="checkbox" name="v[]" value="' . intval($row['id']) . '" form="murvc-price-form" aria-label="' . esc_attr('Pick ' . self::row_label($row)) . '">' : '') . '</td>';
         }
-        $html .= '<td>' . esc_html(self::date_label($row['date'])) . $price_note . '</td>'
+        $html .= '<td>' . esc_html(self::date_label($row['date'])) . '</td>'
             . '<td>' . esc_html($time) . '</td>'
+            . '<td>' . $price . '</td>'
             . '<td>' . intval($row['capacity']) . '</td>'
             . '<td>' . $booked . '</td>'
             . '<td>' . $awaiting . '</td>'
@@ -2530,7 +2764,7 @@ class TeamOversight_Program_Sessions {
         if ($committee) {
             $out .= '<div class="murvc-st-field"><label class="murvc-st-label" for="murvc-st-price">Price (incl. GST)</label>'
                 . '$<input type="text" inputmode="decimal" id="murvc-st-price" name="price" size="8" value="' . esc_attr($values['price']) . '"> '
-                . '<span class="murvc-st-note">' . esc_html('The standard price is ' . self::money($standard) . '. Change it only for these sessions.') . '</span></div>';
+                . '<span class="murvc-st-note">' . esc_html('The standard price is ' . self::money($standard) . '. Another price is these sessions\' own: a change to the standard price leaves them alone.') . '</span></div>';
         } else {
             $out .= '<div class="murvc-st-field"><span class="murvc-st-label">Price</span>' . esc_html(self::money($standard) . ' (the standard price; only the committee can change it)') . '</div>';
         }
