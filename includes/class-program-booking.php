@@ -965,8 +965,9 @@ class TeamOversight_Program_Booking {
         $tiers = $setup['tiers'];
         $selling = $current > 0 && TeamOversight_Program_Sessions::selling($key);
 
+        // 1.99.4 (club report 2 Dec 2026): no heading of its own. The Book page's title is the heading,
+        // so the shortcode's "Book NAME Sundays" read as a second title; the price line names the day.
         $out = self::styles() . '<div class="murvc-book" data-program="' . esc_attr($key) . '">';
-        $out .= '<h2>' . esc_html('Book ' . $name . ' ' . $unit[1]) . '</h2>';
         $price = self::common_cents($rows, $setup);
         if ($price > 0) {
             $out .= '<p class="murvc-book-price">' . esc_html(self::short_money($price) . ' a ' . $unit[0] . (empty($tiers) ? '.' : ', less when you book more.')) . '</p>';
@@ -1026,7 +1027,7 @@ class TeamOversight_Program_Booking {
         } elseif ($time !== '') {
             $out .= '<p class="murvc-book-times">' . esc_html($groups[$time]) . '</p>';
         }
-        $out .= '<h3>' . esc_html('Coming ' . $unit[1]) . '</h3><ul class="murvc-book-list">';
+        $out .= '<h2>' . esc_html('Coming ' . $unit[1]) . '</h2><ul class="murvc-book-list">';
         $any = false;
         foreach ($rows as $row) {
             if ($row['group'] !== $time) {
