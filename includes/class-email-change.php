@@ -1243,7 +1243,7 @@ class TeamOversight_Email_Change {
             'program' => 'Your club account',
             'heading' => 'Your account email was changed',
             'preheader' => 'Club emails now go to a different address.',
-            'body' => "Hi {first_name},\n\nThe email address on your Melbourne University Renegades account was changed on {date}. Club emails now go to an address starting {masked}.\n\nIf you made this change, there's nothing more to do. If you didn't, reply to this email and we'll put it right.",
+            'body' => "Hi {first_name},\n\nThe email address on your Melbourne University Renegades account was changed on {date}. Club emails now go to {masked}.\n\nIf you made this change, there's nothing more to do. If you didn't, reply to this email and we'll put it right.",
             'vars' => $vars,
             'why' => 'You\'re getting this because it\'s about your Renegades account.',
         ));
