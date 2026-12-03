@@ -290,6 +290,8 @@ class TeamOversight_Member_Lookup {
                 'adopt' => (int) $preview['adopt'],
                 'billing' => (string) $preview['billing'],
                 'billing_email' => (string) $preview['billing_email'],
+                'username' => isset($preview['username']) ? (string) $preview['username'] : 'none',
+                'username_words' => isset($preview['username_words']) ? (string) $preview['username_words'] : '',
                 'warnings' => array_values((array) $preview['warnings']),
                 'warnings_html' => array_values((array) $preview['warnings_html']),
                 'flag_words' => $flag_words,
@@ -440,6 +442,11 @@ class TeamOversight_Member_Lookup {
         } elseif (isset($pv['billing_email']) && (string) $pv['billing_email'] !== '') {
             $lines[] = 'Billing email: already the new address.';
         }
+        // The username follows (a username kept for a reason is one of the
+        // warnings above).
+        if (isset($pv['username']) && $pv['username'] === 'change' && !empty($pv['username_words'])) {
+            $lines[] = (string) $pv['username_words'];
+        }
         if (!$case_only) {
             if (!$typed['tell']) {
                 $lines[] = 'Nobody will be emailed about this change.';
@@ -514,7 +521,15 @@ class TeamOversight_Member_Lookup {
             $ts = strtotime((string) $row['created_at']);
             $date = $ts ? esc_html(date('j M Y', $ts)) . ' <span class="murvc-muted">' . esc_html(date('g:ia', $ts)) . '</span>' : esc_html((string) $row['created_at']);
 
-            $change = esc_html((string) $row['old_email']) . ' &rarr; ' . esc_html((string) $row['new_email']);
+            $username_only = !empty($row['username_only']);
+            if ($username_only) {
+                // wp club-manager email usernames: the username, not the
+                // email, changed (old username → the account email).
+                $was = isset($row['old_username']) && (string) $row['old_username'] !== '' ? (string) $row['old_username'] : (string) $row['old_email'];
+                $change = esc_html($was) . ' &rarr; ' . esc_html((string) $row['new_email']);
+            } else {
+                $change = esc_html((string) $row['old_email']) . ' &rarr; ' . esc_html((string) $row['new_email']);
+            }
             if (!empty($row['case_only'])) {
                 $change .= ' <span class="murvc-muted">(letter case only)</span>';
             }
@@ -523,9 +538,16 @@ class TeamOversight_Member_Lookup {
             }
 
             $total = isset($row['total']) ? intval($row['total']) : 0;
-            $records = $total > 0
-                ? esc_html($total . ' record' . ($total === 1 ? '' : 's')) . '<br><span class="murvc-muted">' . esc_html((string) $row['count_words']) . '</span>'
-                : '<span class="murvc-muted">none</span>';
+            if ($username_only) {
+                $records = esc_html('Username only');
+            } else {
+                $records = $total > 0
+                    ? esc_html($total . ' record' . ($total === 1 ? '' : 's')) . '<br><span class="murvc-muted">' . esc_html((string) $row['count_words']) . '</span>'
+                    : '<span class="murvc-muted">none</span>';
+                if (isset($row['username']) && $row['username'] === 'changed') {
+                    $records .= '<br>' . esc_html('Username changed too');
+                }
+            }
 
             $check = array();
             foreach ((array) $row['flag_words'] as $words) {

@@ -28,8 +28,15 @@ if (!defined('ABSPATH')) {
  * team_attendance's email (and a legacy tick's person_key and user_id),
  * team_accreditations.user_id (never its email: Volleyball Victoria's copy),
  * the billing_email user meta, SEEN_META, its own journal and the log.
+ * And the username (section 10, club decision 4 Dec 2026): an account
+ * whose user_login is an email address gets the new email as its username
+ * (with the nicename WordPress made from the old one, and a display name
+ * that was the old username or old email), the account's sessions end
+ * (this browser is signed in again when it is the member's own change),
+ * never on a change of letter case only (see follow_username()).
  * The follow-through changes identity only: never an amount, date, role,
- * status or name, never a re-price, never a team_assignment_changes row,
+ * status or name (a display name that is an old address is an address),
+ * never a re-price, never a team_assignment_changes row,
  * never a TeamOversight_Fee_Timeline writer. With the account merge it is
  * one of the two identity-only writers of 2027+ team places, and it takes
  * the merge's named lock, so the two never write one person's rows at once.
@@ -57,6 +64,11 @@ if (!defined('ABSPATH')) {
  *     new_address_rows number of rows with no account already under the
  *                      new address (never joined)
  *     username_is_old  bool, the username is the current address
+ *     username         'change' / 'keep' / 'none': whether the username
+ *                      follows (section 10)
+ *     username_note    when keep: long, chars, taken or illegal
+ *     username_words   the sentence for the check panel (change) or the
+ *                      warning (keep, also in warnings); '' for none
  *     coupons          number of coupons limited to the current address
  *     typo             '' or the suggested domain (e.g. 'gmail.com')
  *   and, beside the spec's keys:
@@ -93,25 +105,36 @@ if (!defined('ABSPATH')) {
  *     'WP-CLI', 'the site' or a display name), reason, summary (array),
  *     flags (list), flag_words (list), total, counts (table => rows),
  *     count_words ("4 team places and 1 invoice"), notice ('queued', 'sent',
- *     'failed', 'off', 'not_told', 'none'), backfill (bool), created_at.
+ *     'failed', 'off', 'not_told', 'none'), backfill (bool), username
+ *     ('changed', 'kept', 'none', 'failed'), username_note, old_username,
+ *     username_only (bool, a row of align_usernames()), sessions
+ *     ('kept_here', 'ended', 'none'), created_at.
  * - check_address($email, $lookup = true): array(refusal or '', typo domain
  *   or '', takes mail true / false / null). $lookup false skips the DNS
  *   lookup (third value null).
  * - sweep($limit = 50), run_sweep(), backfill($dry_run = true,
  *   $only_user_ids = null), fill_seen_meta($only_user_ids = null),
+ *   align_usernames($dry_run = true, $only_user_ids = null) (section 10.7),
  *   count_words($counts_by_table), flag_words($flag), route($user_id),
  *   route_from($facts) (the pure first-match rule route() applies),
- *   notice_on(), render_notice($kind, $user_id, $old, $new, $ts),
+ *   notice_on(), render_notice($kind, $user_id, $old, $new, $ts, $facts),
  *   send_notices(), restore_kept_billing($user_id), flush_cache().
+ * - $test_sign_in_here: the tests' seam for the sessions step (see there).
+ *
+ * The journal summary's username keys (section 10.4): username (changed,
+ * kept, none, failed), username_note, old_username, nicename 1 and
+ * display_name 1 when they changed, sessions (kept_here, ended, none),
+ * username_only 1 on align_usernames()'s rows.
  *
  * A flag is array(type, table, season, ids (at most 500), count, note):
  * two_invoices, season_left (a season's other rows with no account, left
  * with its flagged invoices so the season is never split),
  * attendance_clash, new_address_on_other_rows, old_address_taken,
  * old_address_rows_left (a member's own change: rows with no account under
- * the old address are listed, never joined), failed (note = the step). A
- * failed step leaves SEEN_META as it was, so the daily check runs the
- * follow-through again.
+ * the old address are listed, never joined), username_kept (note = long,
+ * chars, taken, illegal or moved), failed (note = the step: select, adopt,
+ * rewrite, billing, username). A failed step leaves SEEN_META as it was,
+ * so the daily check runs the follow-through again.
  *
  * No address goes in a URL, the PHP error log (the follow-through's
  * queries run with $wpdb->suppress_errors()) or an activity-log message.
@@ -138,6 +161,23 @@ class TeamOversight_Email_Change {
 
     /** Seconds the follow-through waits for the account merge's lock. */
     const LOCK_WAIT = 10;
+
+    /** users.user_login is varchar(60); a nicename has at most 50 characters. */
+    const LOGIN_MAX = 60;
+    const NICENAME_MAX = 50;
+
+    /**
+     * Why a username was kept (section 10.1), as the end of a sentence:
+     * flag_words() reads "Username not changed: ...", preview()'s warning
+     * "Their username stays OLD: ...".
+     */
+    const USERNAME_KEPT_WORDS = array(
+        'long' => 'the new email is too long for a username',
+        'chars' => 'the new email has a character a username can\'t have',
+        'taken' => 'the new email is already another account\'s username',
+        'illegal' => 'the new email isn\'t allowed as a username',
+        'moved' => 'the username or email changed while this ran',
+    );
 
     const ROUTE_WORDS = array(
         'member_lookup' => 'Member Lookup (Change email)',
@@ -244,6 +284,20 @@ class TeamOversight_Email_Change {
     private static $column_cache = array();
     private static $dns_cache = array();
 
+    /**
+     * Tests only (they run under WP-CLI, where a rename never signs this
+     * request in again). True lets the next follow-through's sessions step
+     * take its "signed in on this request" branch although WP_CLI is
+     * defined and headers may count as sent; the account must still be the
+     * current user (wp_set_current_user()) and it is still never taken from
+     * cron. A test stops the real cookies with the send_auth_cookies filter
+     * and watches set_logged_in_cookie; that branch also puts the new
+     * cookies in $_COOKIE (the test unsets them). Used once: the next
+     * follow-through takes it and sets it back to false before anything
+     * else, and flush_cache() clears it too.
+     */
+    public static $test_sign_in_here = false;
+
     // ------------------------------------------------------------------
     // Hooks
     // ------------------------------------------------------------------
@@ -279,7 +333,11 @@ class TeamOversight_Email_Change {
         if (!$now) {
             return;
         }
-        $old = (string) $old_user_data->user_email;
+        // wp_insert_user() slashes the old email on the object it passes
+        // ("to compare it later with slashed new user email"), so an
+        // address with an apostrophe would otherwise read as changed on
+        // every save (WooCommerce saves the account at every checkout).
+        $old = wp_unslash((string) $old_user_data->user_email);
         $new = (string) $now->user_email;
         if ($old === $new) {
             return;
@@ -417,9 +475,16 @@ class TeamOversight_Email_Change {
      * from the seen address as it is now and does nothing when another run
      * already finished it (last_outcome `skipped`), and SEEN_META is left as
      * it is while an earlier change is unfinished (summary `earlier_pending`).
+     * Section 10: after the billing step the username follows
+     * (follow_username(), inside the lock); after the lock is released and
+     * before the action, a renamed account's sessions end or this browser is
+     * signed in again (end_sessions()).
      */
     private static function follow($user_id, $old, $new, $route) {
         global $wpdb;
+        // The tests' seam is used by one follow-through at most.
+        $test_here = (bool) self::$test_sign_in_here;
+        self::$test_sign_in_here = false;
         $user_id = (int) $user_id;
         $old = (string) $old;
         $new = (string) $new;
@@ -430,7 +495,7 @@ class TeamOversight_Email_Change {
         }
         self::$done[$key] = 0;
         self::$last_journal_id = 0;
-        self::$last_outcome = array('journal_id' => 0, 'busy' => false, 'failed' => false, 'skipped' => false, 'total' => 0, 'flags' => 0);
+        self::$last_outcome = array('journal_id' => 0, 'busy' => false, 'failed' => false, 'skipped' => false, 'total' => 0, 'flags' => 0, 'username' => 'none', 'sessions' => 'none');
 
         $case_only = strcasecmp($old, $new) === 0;
         $tool = $route === 'member_lookup';
@@ -516,6 +581,8 @@ class TeamOversight_Email_Change {
         $flags = array();
         $written = self::empty_written();
         $billing = 'none';
+        $uname = self::username_none();
+        $here = false;
         try {
             // The account as the database holds it now, read inside the lock.
             // A run that waited (the daily check read its list before an
@@ -607,6 +674,29 @@ class TeamOversight_Email_Change {
                 $flags[] = self::flag('failed', '', '', array(), 0, 'billing');
             }
 
+            // Step 6b (section 10): an email-shaped username becomes the
+            // address the account holds now (read fresh inside
+            // follow_username()). Never for a change of letter case only:
+            // logins compare without case. A database error is a failed
+            // step (the daily check runs it again); a username kept for a
+            // reason is a flag and the change still goes through.
+            if (!$case_only) {
+                try {
+                    $uname = self::follow_username($user_id, $old);
+                } catch (Throwable $e) {
+                    $uname = self::username_none();
+                    $uname['username'] = 'failed';
+                }
+                if ($uname['username'] === 'failed') {
+                    $flags[] = self::flag('failed', '', '', array(), 0, 'username');
+                } elseif ($uname['username'] === 'kept') {
+                    $flags[] = self::flag('username_kept', '', '', array(), 0, $uname['note']);
+                }
+            }
+            // Every login cookie carries the username: decided here (so the
+            // journal says it), done after the lock is released.
+            $here = $uname['username'] === 'changed' && self::signed_in_here($user_id, $test_here);
+
             // Step 8: request caches that may hold the old rows.
             self::flush_club_caches();
 
@@ -636,7 +726,8 @@ class TeamOversight_Email_Change {
                         'notice' => $notice,
                         'new_notice' => $new_notice,
                         'rows' => $written['rows'],
-                    ) + ($superseded ? array('superseded' => 1) : array()) + ($seen_ok ? array() : array('earlier_pending' => 1)),
+                    ) + self::username_summary($uname, $here ? 'kept_here' : 'ended')
+                        + ($superseded ? array('superseded' => 1) : array()) + ($seen_ok ? array() : array('earlier_pending' => 1)),
                     'flags' => $flags,
                 ));
                 if ($journal_id < 0) {
@@ -646,7 +737,7 @@ class TeamOversight_Email_Change {
             } catch (Throwable $e) {
                 $failed = true;
             }
-            self::log($user_id, self::log_message($route, $written['total'], count($flags)));
+            self::log($user_id, self::log_message($route, $written['total'], count($flags), $uname['username'] === 'changed'));
 
             // Step 10: the address handled, unless a step failed (the daily
             // check then runs the follow-through again), or an earlier change
@@ -687,9 +778,29 @@ class TeamOversight_Email_Change {
             $wpdb->suppress_errors($suppress);
         }
 
+        // Section 10.3: a renamed account's login cookies no longer match
+        // it. This browser is signed in again when the account is the one
+        // signed in on this request; otherwise every session ends. The
+        // journal already says what was planned; a different outcome is
+        // written over it.
+        $sessions = 'none';
+        if ($uname['username'] === 'changed') {
+            $sessions = self::end_sessions($user_id, $here);
+            $planned = $here ? 'kept_here' : 'ended';
+            if ($journal_id > 0 && $sessions !== $planned) {
+                try {
+                    self::set_summary_value($journal_id, 'sessions', $sessions);
+                } catch (Throwable $e) {
+                    // The journal keeps the planned value.
+                }
+            }
+        }
+
         foreach ($queued as $k) {
             if (isset(self::$queue[$k])) {
                 self::$queue[$k]['journal_id'] = $journal_id;
+                // The new-address notice says "signed out" only when it is true.
+                self::$queue[$k]['signed_out'] = $sessions === 'ended';
             }
         }
         self::$done[$key] = $journal_id;
@@ -697,6 +808,8 @@ class TeamOversight_Email_Change {
         self::$last_outcome['journal_id'] = $journal_id;
         self::$last_outcome['total'] = $written['total'];
         self::$last_outcome['flags'] = count($flags);
+        self::$last_outcome['username'] = $uname['username'];
+        self::$last_outcome['sessions'] = $sessions;
 
         // Step 11: tell other code (the Social League listens from 0.28.0).
         try {
@@ -1154,6 +1267,374 @@ class TeamOversight_Email_Change {
         }
     }
 
+    // ------------------------------------------------------------------
+    // The username follows the email (section 10)
+    // ------------------------------------------------------------------
+
+    /** follow_username()'s answer when nothing was done. */
+    private static function username_none() {
+        return array('username' => 'none', 'note' => '', 'old_username' => '', 'nicename' => false, 'display_name' => false);
+    }
+
+    /**
+     * The journal summary's username keys: username (changed, kept, none,
+     * failed), username_note (kept: long, chars, taken, illegal, moved),
+     * old_username (the username before; admin-only like the addresses),
+     * nicename 1 and display_name 1 when they changed, sessions (kept_here,
+     * ended, or none when the username didn't change).
+     */
+    private static function username_summary($uname, $sessions) {
+        $out = array('username' => (string) $uname['username']);
+        if ($uname['username'] === 'none') {
+            $out['sessions'] = 'none';
+            return $out;
+        }
+        if ($uname['note'] !== '') {
+            $out['username_note'] = (string) $uname['note'];
+        }
+        if ($uname['old_username'] !== '') {
+            $out['old_username'] = (string) $uname['old_username'];
+        }
+        if ($uname['username'] === 'changed') {
+            if (!empty($uname['nicename'])) {
+                $out['nicename'] = 1;
+            }
+            if (!empty($uname['display_name'])) {
+                $out['display_name'] = 1;
+            }
+            $out['sessions'] = (string) $sessions;
+        } else {
+            $out['sessions'] = 'none';
+        }
+        return $out;
+    }
+
+    /**
+     * Whether the username follows the email (section 10.1), read only:
+     * array(action, note). 'none' when the username isn't an email address,
+     * when $email isn't one, or when the username already is $email
+     * ignoring letter case; 'keep' with the reason (long: over LOGIN_MAX
+     * characters; chars: validate_username() refuses it; taken: another
+     * account's user_login is $email, the database's compare, so letter
+     * case doesn't matter; illegal: in illegal_user_logins); else 'change'.
+     * The caller rules out a change of letter case only.
+     */
+    private static function username_plan($user_id, $login, $email) {
+        global $wpdb;
+        $login = (string) $login;
+        $email = (string) $email;
+        if ($email === '' || !is_email($login) || !is_email($email) || strcasecmp($login, $email) === 0) {
+            return array('none', '');
+        }
+        $length = function_exists('mb_strlen') ? mb_strlen($email, 'UTF-8') : strlen($email);
+        if ($length > self::LOGIN_MAX) {
+            return array('keep', 'long');
+        }
+        if (!validate_username($email)) {
+            return array('keep', 'chars');
+        }
+        $other = (int) $wpdb->get_var($wpdb->prepare(
+            "SELECT ID FROM {$wpdb->users} WHERE user_login = %s AND ID <> %d ORDER BY ID LIMIT 1",
+            $email, (int) $user_id
+        ));
+        if ($other > 0) {
+            return array('keep', 'taken');
+        }
+        $illegal = array_map('strtolower', array_map('strval', (array) apply_filters('illegal_user_logins', array())));
+        if (in_array(strtolower($email), $illegal, true)) {
+            return array('keep', 'illegal');
+        }
+        return array('change', '');
+    }
+
+    /**
+     * The rename (section 10.2). Reads the account's row fresh from the
+     * database and, when username_plan() says so, writes ONE compare-and-set
+     * UPDATE on the users table by ID, the old user_login and the email
+     * (both by bytes), and, in the same statement, that no other account
+     * holds the new login: user_login = the email exactly as user_email
+     * stores it; user_nicename only when it is the one WordPress made from
+     * the old username (made from the new one, unique as wp_insert_user()
+     * makes it); display_name = the email only when it is the old username
+     * or $old_email (null: the account email) ignoring case. Never
+     * wp_update_user() or wp_insert_user(): they can't change a login and
+     * would run profile_update again. Then the caches: clean_user_cache()
+     * with the OLD user object (its login and slug keys go), the new login
+     * and slug keys, and Ultimate Member's copy. The caller holds the merge
+     * lock and has errors suppressed (the row carries an address).
+     * Returns username_none()'s keys: username changed / kept (note long,
+     * chars, taken, illegal, moved) / none / failed (a database error).
+     */
+    private static function follow_username($user_id, $old_email = null) {
+        global $wpdb;
+        $user_id = (int) $user_id;
+        $out = self::username_none();
+        $row = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$wpdb->users} WHERE ID = %d", $user_id));
+        if (!$row) {
+            if ((string) $wpdb->last_error !== '') {
+                $out['username'] = 'failed';
+            }
+            return $out;
+        }
+        $login = (string) $row->user_login;
+        $email = (string) $row->user_email;
+        $old_email = $old_email === null ? $email : (string) $old_email;
+        list($action, $note) = self::username_plan($user_id, $login, $email);
+        if ((string) $wpdb->last_error !== '') {
+            $out['username'] = 'failed';
+            return $out;
+        }
+        if ($action === 'none') {
+            return $out;
+        }
+        $out['old_username'] = $login;
+        if ($action === 'keep') {
+            $out['username'] = 'kept';
+            $out['note'] = $note;
+            return $out;
+        }
+
+        $nicename = (string) $row->user_nicename;
+        $new_nicename = '';
+        if (self::nicename_from_login($nicename, $login)) {
+            $new_nicename = self::unique_nicename($email, $user_id);
+            if ($new_nicename === $nicename) {
+                $new_nicename = '';
+            }
+        }
+        $display = (string) $row->display_name;
+        $plain_display = trim(html_entity_decode($display, ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+        $set_display = $display !== $email
+            && (strcasecmp($plain_display, $login) === 0 || ($old_email !== '' && strcasecmp($plain_display, $old_email) === 0));
+
+        $sets = array('user_login = %s');
+        $args = array($email);
+        $where = 'ID = %d AND CAST(user_login AS BINARY) = CAST(%s AS BINARY) AND CAST(user_email AS BINARY) = CAST(%s AS BINARY)';
+        $where_args = array($user_id, $login, $email);
+        if ($new_nicename !== '') {
+            $sets[] = 'user_nicename = %s';
+            $args[] = $new_nicename;
+            $where .= ' AND CAST(user_nicename AS BINARY) = CAST(%s AS BINARY)';
+            $where_args[] = $nicename;
+        }
+        if ($set_display) {
+            $sets[] = 'display_name = %s';
+            $args[] = $email;
+            $where .= ' AND CAST(display_name AS BINARY) = CAST(%s AS BINARY)';
+            $where_args[] = $display;
+        }
+        // The derived table with a LIMIT is built first, so MySQL allows
+        // reading the table it updates (no unique key on user_login).
+        $where .= " AND NOT EXISTS (SELECT 1 FROM (SELECT ID FROM {$wpdb->users} WHERE user_login = %s AND ID <> %d LIMIT 1) other_login)";
+        $where_args[] = $email;
+        $where_args[] = $user_id;
+        $n = $wpdb->query($wpdb->prepare(
+            "UPDATE {$wpdb->users} SET " . implode(', ', $sets) . " WHERE $where",
+            array_merge($args, $where_args)
+        ));
+        if ($n === false) {
+            $out['username'] = 'failed';
+            return $out;
+        }
+        if ((int) $n === 0) {
+            // Nothing written: another account took the login, or the row
+            // changed since it was read.
+            $now = $wpdb->get_row($wpdb->prepare("SELECT user_login FROM {$wpdb->users} WHERE ID = %d", $user_id));
+            if ($now && (string) $now->user_login === $email) {
+                $out['old_username'] = '';
+                return $out; // already the email: nothing to do
+            }
+            $taken = (int) $wpdb->get_var($wpdb->prepare(
+                "SELECT ID FROM {$wpdb->users} WHERE user_login = %s AND ID <> %d ORDER BY ID LIMIT 1",
+                $email, $user_id
+            ));
+            $out['username'] = 'kept';
+            $out['note'] = $taken > 0 ? 'taken' : 'moved';
+            return $out;
+        }
+
+        $out['username'] = 'changed';
+        $out['nicename'] = $new_nicename !== '';
+        $out['display_name'] = $set_display;
+        try {
+            self::clear_user_caches($user_id, $row, $email, $new_nicename);
+        } catch (Throwable $e) {
+            // The rename stands; the caches expire on their own.
+        }
+        return $out;
+    }
+
+    /**
+     * After a rename: clean_user_cache() with the OLD user object (so its
+     * login, slug and email keys go), the new login and slug keys, Ultimate
+     * Member's own copy of the account, and the signed-in user object of
+     * this request when it is this account (it would keep the old login).
+     */
+    private static function clear_user_caches($user_id, $old_row, $new_login, $new_nicename) {
+        clean_user_cache(new WP_User($old_row));
+        wp_cache_delete($new_login, 'userlogins');
+        if ($new_nicename !== '') {
+            wp_cache_delete($new_nicename, 'userslugs');
+        }
+        $um_done = false;
+        if (function_exists('UM')) {
+            try {
+                $um = UM();
+                if (is_object($um) && is_callable(array($um, 'user'))) {
+                    $um_user = $um->user();
+                    if (is_object($um_user) && method_exists($um_user, 'remove_cache')) {
+                        $um_user->remove_cache($user_id);
+                        $um_done = true;
+                    }
+                }
+            } catch (Throwable $e) {
+                $um_done = false;
+            }
+        }
+        if (!$um_done) {
+            delete_option('um_cache_userdata_' . (int) $user_id);
+        }
+        if (get_current_user_id() === (int) $user_id) {
+            $fresh = get_userdata($user_id);
+            $me = wp_get_current_user();
+            if ($fresh && $me instanceof WP_User && (int) $me->ID === (int) $user_id) {
+                $me->init($fresh->data);
+            }
+        }
+    }
+
+    /**
+     * Whether $nicename is the one WordPress made from $login:
+     * sanitize_title(mb_substr($login, 0, 50)), or that cut to make room for
+     * "-N" (N from 2), as wp_insert_user() makes a taken one unique.
+     */
+    private static function nicename_from_login($nicename, $login) {
+        $nicename = (string) $nicename;
+        $base = self::nicename_base($login);
+        if ($base === '' || $nicename === '') {
+            return false;
+        }
+        if ($nicename === $base) {
+            return true;
+        }
+        if (preg_match('/^(.+)-(\d+)$/D', $nicename, $m) === 1 && (int) $m[2] >= 2) {
+            return $m[1] === self::cut($base, self::NICENAME_MAX - 1 - strlen($m[2]));
+        }
+        return false;
+    }
+
+    /** The nicename WordPress makes from a login, before it is made unique. */
+    private static function nicename_base($login) {
+        return (string) sanitize_title(self::cut((string) $login, self::NICENAME_MAX));
+    }
+
+    /**
+     * The nicename for $login, unique among the other accounts as
+     * wp_insert_user() makes it (-2, -3 ... within 50 characters). '' when
+     * none can be made.
+     */
+    private static function unique_nicename($login, $user_id) {
+        global $wpdb;
+        $base = self::nicename_base($login);
+        $length = function_exists('mb_strlen') ? mb_strlen($base, 'UTF-8') : strlen($base);
+        if ($base === '' || $length > self::NICENAME_MAX) {
+            return '';
+        }
+        $candidate = $base;
+        for ($suffix = 2; $suffix < 1000; $suffix++) {
+            $other = (int) $wpdb->get_var($wpdb->prepare(
+                "SELECT ID FROM {$wpdb->users} WHERE user_nicename = %s AND ID <> %d LIMIT 1",
+                $candidate, (int) $user_id
+            ));
+            if ($other <= 0) {
+                return $candidate;
+            }
+            $candidate = self::cut($base, self::NICENAME_MAX - 1 - strlen((string) $suffix)) . '-' . $suffix;
+        }
+        return '';
+    }
+
+    private static function cut($text, $max) {
+        return function_exists('mb_substr') ? mb_substr((string) $text, 0, max(0, (int) $max), 'UTF-8') : substr((string) $text, 0, max(0, (int) $max));
+    }
+
+    /**
+     * Whether the renamed account is the one signed in on this request and
+     * this request can sign it in again: not WP-CLI, not cron, headers not
+     * sent. $test_here (the tests' seam, $test_sign_in_here) lets the
+     * WP-CLI and headers rules pass; the account must still be the current
+     * user and it is never cron.
+     */
+    private static function signed_in_here($user_id, $test_here = false) {
+        $user_id = (int) $user_id;
+        if ($user_id <= 0 || get_current_user_id() !== $user_id) {
+            return false;
+        }
+        if (function_exists('wp_doing_cron') ? wp_doing_cron() : (defined('DOING_CRON') && DOING_CRON)) {
+            return false;
+        }
+        if ($test_here) {
+            return true;
+        }
+        if (defined('WP_CLI') && WP_CLI) {
+            return false;
+        }
+        return !headers_sent();
+    }
+
+    /**
+     * Section 10.3. $here: destroy all the account's sessions, then sign
+     * this browser in again the way wp_update_user() does after a password
+     * change (remember-me when the logged_in cookie's expiry is further off
+     * than the default 2-day life), and put the new cookies in $_COOKIE so
+     * the rest of this request reads them (wp_update_user() re-reads the
+     * logged_in cookie when the same save changes the password, and nonces
+     * use its token). Otherwise every session ends. Returns 'kept_here',
+     * 'ended', or 'none' when the sessions couldn't be ended.
+     */
+    private static function end_sessions($user_id, $here) {
+        $user_id = (int) $user_id;
+        $ended = false;
+        try {
+            if (!$here) {
+                WP_Session_Tokens::get_instance($user_id)->destroy_all();
+                return 'ended';
+            }
+            $cookie = wp_parse_auth_cookie('', 'logged_in');
+            $life = (int) apply_filters('auth_cookie_expiration', 2 * DAY_IN_SECONDS, $user_id, false);
+            $remember = $cookie !== false && ((int) $cookie['expiration'] - time()) > $life;
+            WP_Session_Tokens::get_instance($user_id)->destroy_all();
+            $ended = true;
+            wp_clear_auth_cookie();
+            $set = array();
+            $catch_logged_in = function ($value) use (&$set) {
+                $set['logged_in'] = (string) $value;
+            };
+            $catch_auth = function ($value, $expire = 0, $expiration = 0, $uid = 0, $scheme = '') use (&$set) {
+                $set[(string) $scheme] = (string) $value;
+            };
+            add_action('set_logged_in_cookie', $catch_logged_in, 10, 1);
+            add_action('set_auth_cookie', $catch_auth, 10, 5);
+            try {
+                wp_set_auth_cookie($user_id, $remember);
+            } finally {
+                remove_action('set_logged_in_cookie', $catch_logged_in, 10);
+                remove_action('set_auth_cookie', $catch_auth, 10);
+            }
+            if (isset($set['logged_in']) && $set['logged_in'] !== '' && defined('LOGGED_IN_COOKIE')) {
+                $_COOKIE[LOGGED_IN_COOKIE] = $set['logged_in'];
+            }
+            if (isset($set['secure_auth']) && $set['secure_auth'] !== '' && defined('SECURE_AUTH_COOKIE')) {
+                $_COOKIE[SECURE_AUTH_COOKIE] = $set['secure_auth'];
+            } elseif (isset($set['auth']) && $set['auth'] !== '' && defined('AUTH_COOKIE')) {
+                $_COOKIE[AUTH_COOKIE] = $set['auth'];
+            }
+            return isset($set['logged_in']) ? 'kept_here' : 'ended';
+        } catch (Throwable $e) {
+            return $ended ? 'ended' : 'none';
+        }
+    }
+
     private static function flush_club_caches() {
         foreach (array('TeamOversight_Fee_Timeline', 'TeamOversight_Offers', 'TeamOversight_Fee_Cover') as $class) {
             if (class_exists($class) && method_exists($class, 'flush_cache')) {
@@ -1238,8 +1719,11 @@ class TeamOversight_Email_Change {
         }
     }
 
-    private static function log_message($route, $total, $flag_count) {
+    private static function log_message($route, $total, $flag_count, $renamed = false) {
         $message = 'Account email changed by ' . self::route_words($route) . ': ' . self::plural((int) $total, 'club record') . ' updated.';
+        if ($renamed) {
+            $message .= ' Username changed too.';
+        }
         if ($flag_count > 0) {
             $message .= ' ' . self::plural((int) $flag_count, 'flag') . ' to check on Member Lookup.';
         }
@@ -1278,7 +1762,8 @@ class TeamOversight_Email_Change {
         foreach ($queue as $item) {
             $ok = false;
             try {
-                list($subject, $email) = self::render_notice($item['kind'], $item['user_id'], $item['old'], $item['new'], $item['ts']);
+                $facts = array('signed_out' => !empty($item['signed_out']));
+                list($subject, $email) = self::render_notice($item['kind'], $item['user_id'], $item['old'], $item['new'], $item['ts'], $facts);
                 $to = $item['kind'] === 'old' ? $item['old'] : $item['new'];
                 $ok = TeamOversight_Email::send($to, $subject, $email, self::notice_headers());
             } catch (Throwable $e) {
@@ -1293,9 +1778,12 @@ class TeamOversight_Email_Change {
     /**
      * The notice to the old address ($kind 'old') or the new one ('new'),
      * in the club look. Returns array(subject, email) with email = render()'s
-     * array(html, text, id).
+     * array(html, text, id). $facts: signed_out (bool, the new-address
+     * notice says the member was signed out: the username changed and their
+     * sessions ended, section 10.6).
      */
-    public static function render_notice($kind, $user_id, $old, $new, $ts = null) {
+    public static function render_notice($kind, $user_id, $old, $new, $ts = null, $facts = array()) {
+        $facts = is_array($facts) ? $facts : array();
         $user = get_userdata((int) $user_id);
         $name = $user ? (string) $user->display_name : '';
         $ts = $ts ? (int) $ts : time();
@@ -1311,12 +1799,16 @@ class TeamOversight_Email_Change {
             $where = ($billing !== '' && strcasecmp($billing, (string) $new) !== 0)
                 ? 'Fee reminders and team emails will come here. Shop receipts still go to the billing email saved on your account.'
                 : 'Receipts, fee reminders and team emails will come here.';
+            // Signed out only when the username changed and their sessions
+            // ended (section 10.6); an administrator changing their own
+            // email stays signed in where they made it.
+            $signed_out = !empty($facts['signed_out']) ? ' You\'ve been signed out, so sign in again.' : '';
             $subject = 'Your Renegades account now uses this email';
             $email = TeamOversight_Email::render(array(
                 'program' => 'Your club account',
                 'heading' => 'This is your account email now',
                 'preheader' => 'Use this address to sign in from now on.',
-                'body' => "Hi {first_name},\n\nYour Melbourne University Renegades account now uses this email address. Use it to sign in and to reset your password from now on. " . $where . "\n\nIf you didn't expect this, reply to this email.",
+                'body' => "Hi {first_name},\n\nYour Melbourne University Renegades account now uses this email address. Sign in with this email address and use it to reset your password from now on." . $signed_out . ' ' . $where . "\n\nIf you didn't expect this, reply to this email.",
                 'vars' => $vars,
                 'why' => 'You\'re getting this because it\'s about your Renegades account.',
             ));
@@ -1327,7 +1819,9 @@ class TeamOversight_Email_Change {
             'program' => 'Your club account',
             'heading' => 'Your account email was changed',
             'preheader' => 'Club emails now go to a different address.',
-            'body' => "Hi {first_name},\n\nThe email address on your Melbourne University Renegades account was changed on {date}. Club emails now go to {masked}.\n\nIf you made this change, there's nothing more to do. If you didn't, reply to this email and we'll put it right.",
+            // True whether or not the username changed: the club's login
+            // form looks an address up by email only (section 10.6).
+            'body' => "Hi {first_name},\n\nThe email address on your Melbourne University Renegades account was changed on {date}. Club emails now go to {masked}. To sign in, use your new email address.\n\nIf you made this change, there's nothing more to do. If you didn't, reply to this email and we'll put it right.",
             'vars' => $vars,
             'why' => 'You\'re getting this because it\'s about your Renegades account.',
         ));
@@ -1388,6 +1882,9 @@ class TeamOversight_Email_Change {
             'billing' => 'none',
             'new_address_rows' => 0,
             'username_is_old' => false,
+            'username' => 'none',
+            'username_note' => '',
+            'username_words' => '',
             'coupons' => 0,
             'typo' => '',
             'refusals_html' => array(),
@@ -1512,9 +2009,22 @@ class TeamOversight_Email_Change {
                 $out['billing'] = 'keep';
             }
 
-            $out['username_is_old'] = strcasecmp((string) $user->user_login, $current) === 0;
-            if ($out['username_is_old'] && !$case_only) {
-                self::say($out, 'warnings', 'Their username is their old address. They can still sign in with it; WordPress can\'t change a username.');
+            // The username follows an email-shaped username (section 10),
+            // decided as the follow-through will, on the stored username.
+            $login = (string) $wpdb->get_var($wpdb->prepare("SELECT user_login FROM {$wpdb->users} WHERE ID = %d", $user_id));
+            $out['username_is_old'] = strcasecmp($login, $current) === 0;
+            if (!$case_only) {
+                list($action, $note) = self::username_plan($user_id, $login, $new);
+                if ($action === 'change') {
+                    $out['username'] = 'change';
+                    $out['username_words'] = 'Username: changes to the new email too. They\'ll be signed out on every device and sign in again with the new email.';
+                } elseif ($action === 'keep') {
+                    $kept = self::USERNAME_KEPT_WORDS;
+                    $out['username'] = 'keep';
+                    $out['username_note'] = $note;
+                    $out['username_words'] = 'Their username stays ' . $login . ': ' . (isset($kept[$note]) ? $kept[$note] : 'it can\'t be changed') . '.';
+                    self::say($out, 'warnings', $out['username_words']);
+                }
             }
 
             if (!$case_only) {
@@ -1596,6 +2106,17 @@ class TeamOversight_Email_Change {
             $result['message'] = 'Email changed to ' . $new . '. The club records weren\'t updated yet because another merge or email change was running; the daily check will finish them.';
         } else {
             $result['message'] = 'Email changed to ' . $new . '. ' . self::plural((int) $outcome['total'], 'club record') . ' updated.';
+            if (isset($outcome['username']) && $outcome['username'] === 'changed') {
+                $sessions = isset($outcome['sessions']) ? (string) $outcome['sessions'] : 'none';
+                if ($sessions === 'ended') {
+                    $result['message'] .= ' Username changed too; they\'ve been signed out.';
+                } elseif ($sessions === 'kept_here') {
+                    // An administrator who changed their own email.
+                    $result['message'] .= ' Username changed too; you\'ve been signed out on your other devices.';
+                } else {
+                    $result['message'] .= ' Username changed too.';
+                }
+            }
             if (!empty($outcome['failed'])) {
                 $result['message'] .= ' Some records couldn\'t be updated; the daily check will try again.';
             }
@@ -1670,6 +2191,11 @@ class TeamOversight_Email_Change {
             'count_words' => self::count_words($counts),
             'notice' => isset($summary['notice']) ? (string) $summary['notice'] : 'none',
             'backfill' => !empty($summary['backfill']),
+            'username' => isset($summary['username']) ? (string) $summary['username'] : 'none',
+            'username_note' => isset($summary['username_note']) ? (string) $summary['username_note'] : '',
+            'old_username' => isset($summary['old_username']) ? (string) $summary['old_username'] : '',
+            'username_only' => !empty($summary['username_only']),
+            'sessions' => isset($summary['sessions']) ? (string) $summary['sessions'] : 'none',
             'created_at' => (string) $row['created_at'],
         );
     }
@@ -1738,12 +2264,17 @@ class TeamOversight_Email_Change {
                     . ($one ? 'It wasn\'t' : 'They weren\'t') . ' joined to this member; check whose ' . ($one ? 'it is' : 'they are') . '.';
             case 'old_address_taken':
                 return $what . ' with no account under the old address ' . ($one ? 'was' : 'were') . ' left alone: another account now uses that address.';
+            case 'username_kept':
+                $kept = self::USERNAME_KEPT_WORDS;
+                $note = isset($flag['note']) ? (string) $flag['note'] : '';
+                return 'Username not changed' . (isset($kept[$note]) ? ': ' . $kept[$note] : '') . '.';
             case 'failed':
                 $steps = array(
                     'select' => 'finding the club records',
                     'adopt' => 'joining records with no account',
                     'rewrite' => 'updating the email on club records',
                     'billing' => 'updating the billing email',
+                    'username' => 'changing the username',
                 );
                 $note = isset($flag['note']) ? (string) $flag['note'] : '';
                 $step = isset($steps[$note]) ? $steps[$note] : 'one step';
@@ -2198,6 +2729,155 @@ class TeamOversight_Email_Change {
         return $ids;
     }
 
+    /**
+     * Usernames left behind before 2.0.0 (section 10.7): accounts whose
+     * username is an email address other than the account email (ignoring
+     * letter case). A dry run counts only. $dry_run false renames each
+     * through the follow-through's own rename, per account under the merge
+     * lock (waiting LOCK_WAIT like the follow-through), ends its sessions
+     * after the lock, and writes one journal row (route `cli`, old_email =
+     * new_email = the account email, summary.username_only 1) and one log
+     * line (no address); no notice, no club row touched. A username kept
+     * for a reason gets no journal row (it is only counted). $only_user_ids
+     * keeps it to those accounts, which a test must always pass. Returns
+     *   dry_run, checked (accounts found), change (would change, or were
+     *   changed after an apply), kept (reason => accounts), and after an
+     *   apply: changed, failed, busy (lock not granted), journal_rows.
+     */
+    public static function align_usernames($dry_run = true, $only_user_ids = null) {
+        global $wpdb;
+        $only = self::id_list($only_user_ids);
+        $out = array(
+            'dry_run' => (bool) $dry_run,
+            'checked' => 0,
+            'change' => 0,
+            'kept' => array(),
+            'changed' => 0,
+            'failed' => 0,
+            'busy' => 0,
+            'journal_rows' => 0,
+        );
+        if (is_array($only) && empty($only)) {
+            return $out;
+        }
+        $suppress = $wpdb->suppress_errors(true);
+        try {
+            $scope = is_array($only) ? ' AND ID IN (' . implode(',', $only) . ')' : '';
+            $rows = $wpdb->get_results($wpdb->prepare(
+                "SELECT ID, user_login, user_email FROM {$wpdb->users} WHERE user_email <> '' AND user_login LIKE %s AND CAST(LOWER(user_login) AS BINARY) <> CAST(LOWER(user_email) AS BINARY)" . $scope . ' ORDER BY ID',
+                '%@%'
+            ));
+            $plans = array();
+            foreach ((array) $rows as $row) {
+                if (!is_email((string) $row->user_login) || strcasecmp((string) $row->user_login, (string) $row->user_email) === 0) {
+                    continue;
+                }
+                $out['checked']++;
+                $plans[(int) $row->ID] = self::username_plan((int) $row->ID, (string) $row->user_login, (string) $row->user_email);
+            }
+        } finally {
+            $wpdb->suppress_errors($suppress);
+        }
+        foreach ($plans as $id => $plan) {
+            list($action, $note) = $plan;
+            if ($dry_run) {
+                if ($action === 'change') {
+                    $out['change']++;
+                } elseif ($action === 'keep') {
+                    $out['kept'][$note] = (isset($out['kept'][$note]) ? $out['kept'][$note] : 0) + 1;
+                }
+                continue;
+            }
+            self::align_account($id, $out);
+        }
+        if (!$dry_run) {
+            $out['change'] = $out['changed'];
+        }
+        return $out;
+    }
+
+    /** The apply half of align_usernames() for one account. */
+    private static function align_account($user_id, &$out) {
+        global $wpdb;
+        $user_id = (int) $user_id;
+        $lock = self::lock_name();
+        $suppress = $wpdb->suppress_errors(true);
+        $granted = false;
+        try {
+            $granted = (string) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, %d)', $lock, self::LOCK_WAIT)) === '1';
+        } catch (Throwable $e) {
+            $granted = false;
+        }
+        if (!$granted) {
+            $wpdb->suppress_errors($suppress);
+            $out['busy']++;
+            return;
+        }
+        $uname = self::username_none();
+        $journal_id = 0;
+        try {
+            clean_user_cache($user_id);
+            try {
+                $uname = self::follow_username($user_id, null);
+            } catch (Throwable $e) {
+                $uname = self::username_none();
+                $uname['username'] = 'failed';
+            }
+            if ($uname['username'] === 'failed') {
+                $out['failed']++;
+            } elseif ($uname['username'] === 'kept') {
+                $note = (string) $uname['note'];
+                $out['kept'][$note] = (isset($out['kept'][$note]) ? $out['kept'][$note] : 0) + 1;
+            } elseif ($uname['username'] === 'changed') {
+                $out['changed']++;
+                $email = self::stored_email($user_id);
+                try {
+                    $journal_id = self::write_journal(array(
+                        'user_id' => $user_id,
+                        'old_email' => $email,
+                        'new_email' => $email,
+                        'case_only' => false,
+                        'route' => 'cli',
+                        'changed_by' => get_current_user_id(),
+                        'reason' => '',
+                        'summary' => array(
+                            'counts' => array(),
+                            'adopted' => 0,
+                            'rewritten' => 0,
+                            'total' => 0,
+                            'billing' => 'none',
+                            'notice' => 'none',
+                            'new_notice' => 'none',
+                            'rows' => array(),
+                            'username_only' => 1,
+                        ) + self::username_summary($uname, 'ended'),
+                        'flags' => array(),
+                    ));
+                } catch (Throwable $e) {
+                    $journal_id = 0;
+                }
+                if ($journal_id > 0) {
+                    $out['journal_rows']++;
+                }
+                self::log($user_id, 'Username set to the account email by ' . self::route_words('cli') . '.');
+            }
+        } finally {
+            $wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
+            $wpdb->suppress_errors($suppress);
+        }
+        if ($uname['username'] === 'changed') {
+            // Every login cookie carries the old username: all sessions end.
+            $sessions = self::end_sessions($user_id, false);
+            if ($journal_id > 0 && $sessions !== 'ended') {
+                try {
+                    self::set_summary_value($journal_id, 'sessions', $sessions);
+                } catch (Throwable $e) {
+                    // The journal keeps the planned value.
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------------
     // The same rule on every route (section 6)
     // ------------------------------------------------------------------
@@ -2384,6 +3064,7 @@ class TeamOversight_Email_Change {
         self::$done = array();
         self::$last_journal_id = 0;
         self::$last_outcome = null;
+        self::$test_sign_in_here = false;
     }
 
     // ------------------------------------------------------------------

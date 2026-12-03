@@ -13,6 +13,9 @@ if (!defined('ABSPATH')) {
  *   wp club-manager email backfill [--apply]
  *   wp club-manager email history <user-id> [--limit=<n>] [--format=json]
  *   wp club-manager email sweep [--limit=<n>]
+ *   wp club-manager email usernames [--apply]
+ *
+ * usernames prints counts only too.
  */
 class TeamOversight_Email_Change_CLI {
 
@@ -91,13 +94,19 @@ class TeamOversight_Email_Change_CLI {
         $limit = isset($assoc['limit']) ? max(1, (int) $assoc['limit']) : 20;
         $rows = array();
         foreach (TeamOversight_Email_Change::history($user_id, $limit) as $row) {
+            $how = $row['route_words'] . ($row['backfill'] ? ' (backfill)' : '');
+            if (!empty($row['username_only'])) {
+                $how .= ' (username only, was ' . $row['old_username'] . ')';
+            } elseif (isset($row['username']) && $row['username'] === 'changed') {
+                $how .= ' (username changed too)';
+            }
             $rows[] = array(
                 'id' => $row['id'],
                 'when' => $row['created_at'],
                 'old' => $row['old_email'],
                 'new' => $row['new_email'],
                 'case_only' => $row['case_only'] ? 'yes' : '',
-                'how' => $row['route_words'] . ($row['backfill'] ? ' (backfill)' : ''),
+                'how' => $how,
                 'who' => $row['who'],
                 'records' => $row['total'],
                 'flags' => count($row['flags']),
@@ -133,6 +142,44 @@ class TeamOversight_Email_Change_CLI {
             WP_CLI::warning('A merge or email change was running, so the check stopped early. Run it again.');
         }
         WP_CLI::success('Done.');
+    }
+
+    /**
+     * Set the username to the account email where the username is an email
+     * address other than the account's (left from before 2.0.0, when the
+     * username didn't follow). Without --apply nothing is written and only
+     * counts are printed.
+     *
+     * ## OPTIONS
+     *
+     * [--apply]
+     * : Rename them. Each renamed account is signed out everywhere and gets
+     * one journal row; nobody is emailed and no club record is touched.
+     */
+    public function usernames($args, $assoc) {
+        $apply = !empty($assoc['apply']);
+        $result = TeamOversight_Email_Change::align_usernames(!$apply);
+
+        WP_CLI::line($apply ? 'Usernames (applied):' : 'Usernames (dry run, nothing written):');
+        WP_CLI::line('  Usernames that are an email other than the account email: ' . (int) $result['checked']);
+        WP_CLI::line(($apply ? '  Changed to the account email: ' : '  Would change to the account email: ') . (int) $result['change']);
+        $kept = (array) $result['kept'];
+        ksort($kept);
+        foreach ($kept as $reason => $n) {
+            WP_CLI::line('  Kept (' . $reason . '): ' . (int) $n);
+        }
+        if ($apply) {
+            WP_CLI::line('  Journal rows written: ' . (int) $result['journal_rows']);
+            if ((int) $result['failed'] > 0) {
+                WP_CLI::warning((int) $result['failed'] . ' account(s) failed: a database error. Run it again.');
+            }
+            if ((int) $result['busy'] > 0) {
+                WP_CLI::warning((int) $result['busy'] . ' account(s) skipped: a merge or email change was running. Run it again.');
+            }
+            WP_CLI::success('Done.');
+        } else {
+            WP_CLI::line('Run with --apply to rename them.');
+        }
     }
 }
 
