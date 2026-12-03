@@ -1506,6 +1506,29 @@ class TeamOversight_Members_Page {
             $params[] = '%"associate-member"%';
         }
 
+        // 2.0.0: an accreditation belongs to an account by its user_id, by
+        // email only for a row with none (`uid`, as places and invoices
+        // above), and the account's own rows come first: a row found by
+        // email is used only when the account has none by user_id. Before
+        // the 2.0.0 migration has added the column, by email as before.
+        if (TeamOversight_Imports::accreditations_have_user_id()) {
+            $acc_join = "
+            LEFT JOIN (
+                SELECT COALESCE(NULLIF(a.user_id, 0), au.ID) AS uid,
+                    COALESCE(MAX(CASE WHEN a.user_id > 0 THEN a.accreditation_list END), MAX(a.accreditation_list)) AS accreditation_list
+                FROM {$wpdb->prefix}team_accreditations a
+                LEFT JOIN {$wpdb->users} au ON (a.user_id IS NULL OR a.user_id = 0) AND au.user_email = a.email
+                GROUP BY uid
+            ) acc ON acc.uid = u.ID";
+        } else {
+            $acc_join = "
+            LEFT JOIN (
+                SELECT email, MAX(accreditation_list) AS accreditation_list
+                FROM {$wpdb->prefix}team_accreditations
+                GROUP BY email
+            ) acc ON acc.email = u.user_email";
+        }
+
         $rows = $wpdb->get_results($wpdb->prepare("
             SELECT u.ID, u.user_email, u.display_name,
                 caps.meta_value AS caps,
@@ -1551,11 +1574,7 @@ class TeamOversight_Members_Page {
                 WHERE i.season = %s
                 GROUP BY uid
             ) inv ON inv.uid = u.ID
-            LEFT JOIN (
-                SELECT email, MAX(accreditation_list) AS accreditation_list
-                FROM {$wpdb->prefix}team_accreditations
-                GROUP BY email
-            ) acc ON acc.email = u.user_email
+            {$acc_join}
             {$where}
             ORDER BY u.display_name
         ", ...$params));

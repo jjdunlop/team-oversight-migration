@@ -959,6 +959,27 @@ class TeamOversight_Email {
                 'url' => admin_url('admin.php?page=club-membership-mailouts'),
             );
         }
+        if (class_exists('TeamOversight_Email_Change')) {
+            // 2.0.0: the two notices of an account email change (their words are fixed; the switch for the first
+            // is on Club Membership, Account Emails).
+            $account_emails = class_exists('TeamOversight_Account_Emails') ? TeamOversight_Account_Emails::page_url() : admin_url('admin.php?page=club-membership-account-emails');
+            $rows[] = array(
+                'group' => 'Account email changes',
+                'name' => 'Email changed (to the old address)',
+                'who' => 'The member, at the address they had before the change. It shows only the first letter and the domain of the new address. Reply-To the fee reminders\' Reply-To (Ultimate Member\'s From address when that is blank). WordPress\'s own plain email about the change is not sent while this is on.',
+                'when' => 'Whenever an account\'s email changes, however it was changed (the member\'s Account page, My Account, an administrator, Member Lookup). Not for a change of letter case only, not when the daily check finishes a change, and not from Member Lookup with Tell the member unticked.',
+                'switch' => (TeamOversight_Email_Change::notice_on() ? 'On' : 'Off') . ': the Email changed tick on Club Membership, Account Emails',
+                'url' => $account_emails . '#email-change-notice',
+            );
+            $rows[] = array(
+                'group' => 'Account email changes',
+                'name' => 'Email changed (to the new address)',
+                'who' => 'The member, at their new address. Reply-To the fee reminders\' Reply-To (Ultimate Member\'s From address when that is blank).',
+                'when' => 'Only when an administrator changes the email with Change email on Member Lookup and leaves Tell the member ticked.',
+                'switch' => 'None: the Tell the member tick on Member Lookup\'s Change email form',
+                'url' => admin_url('admin.php?page=club-membership-lookup'),
+            );
+        }
         return $rows;
     }
 

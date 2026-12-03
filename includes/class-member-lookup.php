@@ -16,6 +16,12 @@ if (!defined('ABSPATH')) {
  * queries. It also covers *every* account, not just people on the
  * membership ledger — casual program participants and lapsed members have
  * emergency contacts too.
+ *
+ * 2.0.0: the Profile card's Change email (admin-post murvc_email_change:
+ * Check shows what TeamOversight_Email_Change::preview() finds, Change
+ * email saves through TeamOversight_Email_Change::change()), a Billing
+ * email row when it differs from the account email, and the Email history
+ * card from the change journal. Addresses never go in a URL.
  */
 class TeamOversight_Member_Lookup {
 
@@ -42,15 +48,28 @@ class TeamOversight_Member_Lookup {
     const NEWS_ACTION = 'murvc_news_admin';
     const NEWS_FLASH_PREFIX = 'murvc_lookup_news_flash_';
 
+    /**
+     * 2.0.0: the Profile card's Change email (admin-post). The nonce is
+     * EMAIL_ACTION . '_' . user id; the flash is EMAIL_FLASH_PREFIX . the
+     * administrator's id, for EMAIL_FLASH_SECONDS.
+     */
+    const EMAIL_ACTION = 'murvc_email_change';
+    const EMAIL_FLASH_PREFIX = 'murvc_lookup_email_flash_';
+    const EMAIL_FLASH_SECONDS = 300;
+
+    /** What was typed is kept for one redisplay, cut to this many characters. */
+    const EMAIL_TYPED_MAX = 254;
+
     private static $hooks_registered = false;
 
-    /** Added once, from team_oversight_init(): the Club news emails buttons' handler. */
+    /** Added once, from team_oversight_init(): the Club news emails buttons' and Change email's handlers. */
     public static function register_hooks() {
         if (self::$hooks_registered) {
             return;
         }
         self::$hooks_registered = true;
         add_action('admin_post_' . self::NEWS_ACTION, array(__CLASS__, 'handle_news_admin'));
+        add_action('admin_post_' . self::EMAIL_ACTION, array(__CLASS__, 'handle_email_change'));
     }
 
     /** admin-post murvc_news_admin: Stop club news / Start them again for one account, then back to their page. */
@@ -141,6 +160,464 @@ class TeamOversight_Member_Lookup {
         return '<tr class="murvc-news-row"><th>Club news emails</th><td>' . $cell . '</td></tr>';
     }
 
+    // ------------------------------------------------------------------
+    // Change email (2.0.0)
+    // ------------------------------------------------------------------
+
+    /** admin-post murvc_email_change: Check or Change email for one account, then back to their page #email-change. */
+    public static function handle_email_change() {
+        if (!current_user_can('manage_options')) {
+            wp_die(esc_html('Only administrators can do this.'), '', array('response' => 403));
+        }
+        $out = self::process_email_change($_POST, get_current_user_id());
+        wp_safe_redirect($out['redirect']);
+        exit;
+    }
+
+    /**
+     * Change email without the redirect (the tests call it). $post: the
+     * slashed request: user, step (check | apply), new_email, reason, tell
+     * (1 = tell the member at both addresses), current (the email the page
+     * was drawn with) and _wpnonce for murvc_email_change_<user id>.
+     * Administrators only. Step check runs TeamOversight_Email_Change::
+     * preview() and writes nothing; step apply runs ::change(), which goes
+     * through wp_update_user(). Either way the outcome and what was typed go
+     * in the flash (EMAIL_FLASH_PREFIX + actor id, EMAIL_FLASH_SECONDS) for
+     * the person's page to show once. No address goes in the redirect.
+     * Returns array(ok, message, redirect, refused ('' or cap, nonce,
+     * missing, step, stale, refused), step, preview (preview()'s array or
+     * null), result (change()'s array or null), flash (what was stored, or
+     * null)).
+     */
+    public static function process_email_change($post, $actor_id) {
+        $p = is_array($post) ? wp_unslash($post) : array();
+        $actor_id = intval($actor_id);
+        $user_id = isset($p['user']) && is_scalar($p['user']) ? absint($p['user']) : 0;
+        $step = isset($p['step']) && is_string($p['step']) ? sanitize_key($p['step']) : '';
+        $new = isset($p['new_email']) && is_string($p['new_email']) ? trim($p['new_email']) : '';
+        $reason_max = class_exists('TeamOversight_Email_Change') ? TeamOversight_Email_Change::REASON_MAX : 200;
+        $reason = isset($p['reason']) && is_string($p['reason']) ? self::cut_chars(sanitize_text_field($p['reason']), $reason_max) : '';
+        $tell = !empty($p['tell']);
+        $current = isset($p['current']) && is_string($p['current']) ? $p['current'] : '';
+        $out = array(
+            'ok' => false,
+            'message' => '',
+            'redirect' => $user_id > 0 ? self::profile_url($user_id) . '#email-change' : admin_url('admin.php?page=club-membership-lookup'),
+            'refused' => '',
+            'step' => $step,
+            'preview' => null,
+            'result' => null,
+            'flash' => null,
+        );
+        if ($actor_id <= 0 || !user_can($actor_id, 'manage_options')) {
+            $out['message'] = 'Only administrators can do this.';
+            $out['refused'] = 'cap';
+            return $out;
+        }
+
+        // What the person's page shows once: the outcome, and what was typed
+        // so a refused check can be put right without typing it again.
+        $flash = array(
+            'user_id' => $user_id,
+            'step' => $step,
+            'state' => 'refused',
+            'message' => '',
+            'refusals' => array(),
+            'refusals_html' => array(),
+            'new' => self::cut_chars($new, self::EMAIL_TYPED_MAX),
+            'reason' => $reason,
+            'tell' => $tell,
+            'preview' => null,
+            'flag_words' => array(),
+            'busy' => false,
+            'journal_id' => 0,
+        );
+        $finish = function ($state, $message, $refused = '', $refusals = array(), $refusals_html = null) use (&$out, &$flash, $actor_id) {
+            $refusals = array_values(array_map('strval', (array) $refusals));
+            if ($refusals_html === null) {
+                $refusals_html = array_map('esc_html', $refusals);
+            }
+            $flash['state'] = $state;
+            $flash['message'] = (string) $message;
+            $flash['refusals'] = $refusals;
+            $flash['refusals_html'] = array_values(array_map('strval', (array) $refusals_html));
+            $out['ok'] = $state !== 'refused';
+            $out['message'] = (string) $message;
+            $out['refused'] = $refused;
+            $out['flash'] = $flash;
+            set_transient(self::EMAIL_FLASH_PREFIX . $actor_id, $flash, self::EMAIL_FLASH_SECONDS);
+            return $out;
+        };
+        $refuse = function ($refused, $sentence) use ($finish) {
+            return $finish('refused', $sentence, $refused, array($sentence));
+        };
+
+        $nonce = isset($p['_wpnonce']) && is_string($p['_wpnonce']) ? $p['_wpnonce'] : '';
+        if ($user_id <= 0 || $nonce === '' || !wp_verify_nonce($nonce, self::EMAIL_ACTION . '_' . $user_id)) {
+            return $refuse('nonce', 'This page has expired, so nothing was changed. Reload it and try again.');
+        }
+        if (!class_exists('TeamOversight_Email_Change') || !get_userdata($user_id)) {
+            return $refuse('missing', 'No account with that ID — it may have been deleted.');
+        }
+
+        if ($step === 'check') {
+            $preview = TeamOversight_Email_Change::preview($user_id, $new);
+            $out['preview'] = $preview;
+            if ((string) $preview['current'] !== $current) {
+                return $refuse('stale', 'This member\'s email changed since the page was opened. Reload it and try again.');
+            }
+            if (empty($preview['ok'])) {
+                $sentences = (array) $preview['refusals'];
+                return $finish('refused', implode(' ', $sentences), 'refused', $sentences, (array) $preview['refusals_html']);
+            }
+            // The flags the change would record; rows with no account under
+            // the new address are already one of the warnings.
+            $flag_words = array();
+            foreach ((array) $preview['flags'] as $i => $f) {
+                if (is_array($f) && isset($f['type']) && $f['type'] === 'new_address_on_other_rows') {
+                    continue;
+                }
+                if (isset($preview['flag_words'][$i]) && $preview['flag_words'][$i] !== '') {
+                    $flag_words[] = (string) $preview['flag_words'][$i];
+                }
+            }
+            $flash['preview'] = array(
+                'current' => (string) $preview['current'],
+                'new' => (string) $preview['new'],
+                'case_only' => !empty($preview['case_only']),
+                'total' => (int) $preview['total'],
+                'counts_by_table' => (array) $preview['counts_by_table'],
+                'adopt' => (int) $preview['adopt'],
+                'billing' => (string) $preview['billing'],
+                'billing_email' => (string) $preview['billing_email'],
+                'warnings' => array_values((array) $preview['warnings']),
+                'warnings_html' => array_values((array) $preview['warnings_html']),
+                'flag_words' => $flag_words,
+            );
+            return $finish('preview', '');
+        }
+
+        if ($step === 'apply') {
+            $result = TeamOversight_Email_Change::change($user_id, $new, $actor_id, array(
+                'tell' => $tell,
+                'reason' => $reason,
+                'expected_current' => $current,
+            ));
+            $out['result'] = $result;
+            if (empty($result['ok'])) {
+                $sentences = !empty($result['refusals']) ? (array) $result['refusals'] : array((string) $result['message']);
+                return $finish('refused', (string) $result['message'], 'refused', $sentences);
+            }
+            $flash['busy'] = !empty($result['busy']);
+            $flash['journal_id'] = isset($result['journal_id']) ? (int) $result['journal_id'] : 0;
+            if (!empty($result['journal']) && is_array($result['journal']) && !empty($result['journal']['flag_words'])) {
+                $flash['flag_words'] = array_values(array_filter(array_map('strval', (array) $result['journal']['flag_words'])));
+            }
+            return $finish('done', (string) $result['message']);
+        }
+
+        return $refuse('step', 'That button isn\'t recognised. Reload the page and try again.');
+    }
+
+    /**
+     * The Profile card's Change email button: a details element (no script)
+     * holding the Check form. $with_id: anchor it at #email-change (the
+     * page leaves the anchor to the panel when one is shown). '' when the
+     * follow-through isn't in this build.
+     */
+    public static function email_change_html($user, $with_id = true) {
+        if (!($user instanceof WP_User) || !class_exists('TeamOversight_Email_Change')) {
+            return '';
+        }
+        return '<details class="murvc-email-change"' . ($with_id ? ' id="email-change"' : '') . '>'
+            . '<summary class="button button-small">Change email</summary>'
+            . self::email_form_html($user)
+            . '</details>';
+    }
+
+    /**
+     * The panel the page shows once after Check or Change email (card-wide,
+     * #email-change), from the flash process_email_change() stored: the
+     * refusal with the form to check again; what the change will do with
+     * Change email and Cancel; or the outcome. '' when the flash isn't
+     * about this account.
+     */
+    public static function email_panel_html($user, $flash) {
+        if (!($user instanceof WP_User) || !is_array($flash) || !isset($flash['user_id']) || intval($flash['user_id']) !== intval($user->ID)) {
+            return '';
+        }
+        $user_id = intval($user->ID);
+        $state = isset($flash['state']) && in_array($flash['state'], array('refused', 'preview', 'done'), true) ? $flash['state'] : 'refused';
+        $typed = array(
+            'new' => isset($flash['new']) ? (string) $flash['new'] : '',
+            'reason' => isset($flash['reason']) ? (string) $flash['reason'] : '',
+            'tell' => !empty($flash['tell']),
+        );
+        $cancel = '<a class="button" href="' . esc_url(self::profile_url($user_id)) . '">Cancel</a>';
+        $pv = ($state === 'preview' && isset($flash['preview']) && is_array($flash['preview']) && class_exists('TeamOversight_Email_Change')) ? $flash['preview'] : null;
+        if ($state === 'preview' && $pv === null) {
+            $state = 'refused';
+        }
+        // Another change since the check: its preview no longer holds.
+        if ($pv !== null && (!isset($pv['current']) || (string) $pv['current'] !== (string) $user->user_email)) {
+            $state = 'refused';
+            $flash['refusals'] = array('This member\'s email changed since you checked. Check the new address again.');
+            $flash['refusals_html'] = array(esc_html($flash['refusals'][0]));
+        }
+
+        $html = '<div class="murvc-card card-wide murvc-email-panel is-' . esc_attr($state) . '" id="email-change">'
+            . '<h3>Change email</h3>';
+
+        if ($state === 'done') {
+            $busy = !empty($flash['busy']);
+            $html .= '<div class="notice notice-' . ($busy ? 'warning' : 'success') . ' inline"><p>' . esc_html(isset($flash['message']) ? (string) $flash['message'] : '') . '</p></div>';
+            $flags = isset($flash['flag_words']) ? array_values(array_filter((array) $flash['flag_words'])) : array();
+            if (!empty($flags)) {
+                $html .= '<p class="murvc-email-lead">To check:</p><ul class="murvc-email-list">';
+                foreach ($flags as $words) {
+                    $html .= '<li>' . esc_html((string) $words) . '</li>';
+                }
+                $html .= '</ul>';
+            }
+            if (!empty($flash['journal_id'])) {
+                $html .= '<p class="murvc-muted">The change is recorded under Email history below.</p>';
+            }
+            return $html . '</div>';
+        }
+
+        if ($state === 'refused') {
+            $sentences = isset($flash['refusals_html']) ? array_values((array) $flash['refusals_html']) : array();
+            if (empty($sentences) && !empty($flash['message'])) {
+                $sentences = array(esc_html((string) $flash['message']));
+            }
+            $html .= '<div class="notice notice-error inline">';
+            foreach ($sentences as $sentence) {
+                $html .= '<p>' . self::kses_links((string) $sentence) . '</p>';
+            }
+            $html .= '</div>'
+                . '<p class="murvc-email-lead">Check the address again:</p>'
+                . self::email_form_html($user, $typed, $cancel);
+            return $html . '</div>';
+        }
+
+        // The check passed: what the change will do.
+        $current = (string) $pv['current'];
+        $new = (string) $pv['new'];
+        $case_only = !empty($pv['case_only']);
+        $total = isset($pv['total']) ? intval($pv['total']) : 0;
+        $adopt = isset($pv['adopt']) ? intval($pv['adopt']) : 0;
+        $html .= '<p class="murvc-email-fromto"><span class="murvc-muted">' . esc_html($current) . '</span> &rarr; <strong>' . esc_html($new) . '</strong></p>';
+
+        $warnings = isset($pv['warnings_html']) ? array_values((array) $pv['warnings_html']) : array();
+        if (!empty($warnings)) {
+            $html .= '<div class="notice notice-warning inline">';
+            foreach ($warnings as $warning) {
+                $html .= '<p>' . self::kses_links((string) $warning) . '</p>';
+            }
+            $html .= '</div>';
+        }
+
+        $lines = array();
+        if ($case_only) {
+            $lines[] = 'Only the letter case changes, so nobody is emailed.';
+        }
+        if ($total > 0) {
+            $counts = isset($pv['counts_by_table']) ? (array) $pv['counts_by_table'] : array();
+            $lines[] = ucfirst(TeamOversight_Email_Change::count_words($counts)) . ' will show the new address.';
+            if ($adopt > 0) {
+                $lines[] = $total === 1 && $adopt === 1
+                    ? 'It has no account yet and will become this member\'s.'
+                    : 'Of these, ' . $adopt . ($adopt === 1 ? ' has' : ' have') . ' no account yet and will become this member\'s.';
+            }
+        } else {
+            $lines[] = 'No club records need changing.';
+        }
+        $billing = isset($pv['billing']) ? (string) $pv['billing'] : 'none';
+        if ($billing === 'update') {
+            $lines[] = 'Billing email: updated too.';
+        } elseif ($billing === 'keep') {
+            $lines[] = 'Billing email: left as ' . (isset($pv['billing_email']) ? (string) $pv['billing_email'] : '') . ' (it isn\'t the old address).';
+        } elseif (isset($pv['billing_email']) && (string) $pv['billing_email'] !== '') {
+            $lines[] = 'Billing email: already the new address.';
+        }
+        if (!$case_only) {
+            if (!$typed['tell']) {
+                $lines[] = 'Nobody will be emailed about this change.';
+            } elseif (TeamOversight_Email_Change::notice_on()) {
+                $lines[] = 'The member will be told at both addresses.';
+            } else {
+                $lines[] = 'The member will be told at the new address. The email to the old address is switched off on Account Emails.';
+            }
+        }
+        foreach ($lines as $line) {
+            $html .= '<p>' . esc_html($line) . '</p>';
+        }
+        if ($typed['reason'] !== '') {
+            $html .= '<p><span class="murvc-muted">Reason:</span> ' . esc_html($typed['reason']) . '</p>';
+        }
+
+        $flags = isset($pv['flag_words']) ? array_values(array_filter((array) $pv['flag_words'])) : array();
+        if (!empty($flags)) {
+            $html .= '<p class="murvc-email-lead">It will also record these for you to check:</p><ul class="murvc-email-list">';
+            foreach ($flags as $words) {
+                $html .= '<li>' . esc_html((string) $words) . '</li>';
+            }
+            $html .= '</ul>';
+        }
+
+        $html .= '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" class="murvc-email-apply">'
+            . self::email_hidden_fields($user_id, 'apply', $current)
+            . '<input type="hidden" name="new_email" value="' . esc_attr($new) . '">'
+            . '<input type="hidden" name="reason" value="' . esc_attr($typed['reason']) . '">'
+            . '<input type="hidden" name="tell" value="' . ($typed['tell'] ? '1' : '0') . '">'
+            . '<p class="murvc-email-actions"><button type="submit" class="button button-primary">Change email</button> ' . $cancel . '</p>'
+            . '</form>';
+        return $html . '</div>';
+    }
+
+    /**
+     * The Profile card's Billing email row: only when the account has a
+     * billing email that differs from its email, ignoring case. Plain text
+     * (no address in a link).
+     */
+    public static function billing_row_html($user) {
+        if (!($user instanceof WP_User)) {
+            return '';
+        }
+        $billing = (string) get_user_meta($user->ID, 'billing_email', true);
+        if ($billing === '' || strcasecmp($billing, (string) $user->user_email) === 0) {
+            return '';
+        }
+        return '<tr class="murvc-billing-row"><th>Billing email</th><td class="murvc-email-cell">' . esc_html($billing)
+            . ' <span class="murvc-muted">(shop receipts go here)</span></td></tr>';
+    }
+
+    /**
+     * The Email history card (card-wide, after Recent activity): the
+     * account's journal rows from TeamOversight_Email_Change::history(),
+     * newest first, 20 at most. '' when there are none.
+     */
+    public static function email_history_html($user) {
+        if (!($user instanceof WP_User) || !class_exists('TeamOversight_Email_Change')) {
+            return '';
+        }
+        $rows = TeamOversight_Email_Change::history(intval($user->ID), 20);
+        if (empty($rows)) {
+            return '';
+        }
+        $dash = '<span class="murvc-muted">&mdash;</span>';
+        $html = '<div class="murvc-card card-wide" id="email-history"><h3>Email history</h3>'
+            . '<table class="wp-list-table widefat striped murvc-email-history"><thead><tr>'
+            . '<th>Date</th><th>Old &rarr; new</th><th>Who</th><th>How</th><th>Records</th><th>To check</th><th>Reason</th>'
+            . '</tr></thead><tbody>';
+        foreach ($rows as $row) {
+            $ts = strtotime((string) $row['created_at']);
+            $date = $ts ? esc_html(date('j M Y', $ts)) . ' <span class="murvc-muted">' . esc_html(date('g:ia', $ts)) . '</span>' : esc_html((string) $row['created_at']);
+
+            $change = esc_html((string) $row['old_email']) . ' &rarr; ' . esc_html((string) $row['new_email']);
+            if (!empty($row['case_only'])) {
+                $change .= ' <span class="murvc-muted">(letter case only)</span>';
+            }
+            if (!empty($row['backfill'])) {
+                $change .= ' <span class="murvc-muted">(one-off backfill)</span>';
+            }
+
+            $total = isset($row['total']) ? intval($row['total']) : 0;
+            $records = $total > 0
+                ? esc_html($total . ' record' . ($total === 1 ? '' : 's')) . '<br><span class="murvc-muted">' . esc_html((string) $row['count_words']) . '</span>'
+                : '<span class="murvc-muted">none</span>';
+
+            $check = array();
+            foreach ((array) $row['flag_words'] as $words) {
+                if ((string) $words !== '') {
+                    $check[] = (string) $words;
+                }
+            }
+            $summary = isset($row['summary']) && is_array($row['summary']) ? $row['summary'] : array();
+            if (isset($summary['notice']) && $summary['notice'] === 'failed') {
+                $check[] = 'The email to the old address wasn\'t sent.';
+            }
+            if (isset($summary['new_notice']) && $summary['new_notice'] === 'failed') {
+                $check[] = 'The email to the new address wasn\'t sent.';
+            }
+            $check_html = $dash;
+            if (!empty($check)) {
+                $check_html = '';
+                foreach ($check as $words) {
+                    $check_html .= '<p>' . esc_html($words) . '</p>';
+                }
+            }
+
+            $reason = (string) $row['reason'];
+            $html .= '<tr>'
+                . '<td data-sort="' . esc_attr((string) $row['created_at']) . '">' . $date . '</td>'
+                . '<td class="murvc-email-cell">' . $change . '</td>'
+                . '<td>' . esc_html((string) $row['who']) . '</td>'
+                . '<td>' . esc_html((string) $row['route_words']) . '</td>'
+                . '<td data-sort="' . $total . '">' . $records . '</td>'
+                . '<td class="murvc-email-check">' . $check_html . '</td>'
+                . '<td>' . ($reason !== '' ? esc_html($reason) : $dash) . '</td>'
+                . '</tr>';
+        }
+        return $html . '</tbody></table></div>';
+    }
+
+    /**
+     * The Check form: New email, Reason, Tell the member at both addresses.
+     * $values (new, reason, tell) refill it after a refusal; $after is
+     * extra HTML beside the Check button (the panel's Cancel).
+     */
+    private static function email_form_html($user, $values = array(), $after = '') {
+        $user_id = intval($user->ID);
+        $new = isset($values['new']) ? (string) $values['new'] : '';
+        $reason = isset($values['reason']) ? (string) $values['reason'] : '';
+        $tell = array_key_exists('tell', $values) ? !empty($values['tell']) : true;
+        $reason_max = class_exists('TeamOversight_Email_Change') ? TeamOversight_Email_Change::REASON_MAX : 200;
+        return '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" class="murvc-email-form">'
+            . self::email_hidden_fields($user_id, 'check', (string) $user->user_email)
+            . '<label>New email<input type="email" name="new_email" value="' . esc_attr($new) . '" required autocomplete="off"></label>'
+            . '<label>Reason (optional)<input type="text" name="reason" value="' . esc_attr($reason) . '" maxlength="' . intval($reason_max) . '" autocomplete="off">'
+            . '<span class="description">Only committee members see this.</span></label>'
+            . '<label class="murvc-email-tell"><input type="checkbox" name="tell" value="1"' . ($tell ? ' checked' : '') . '> Tell the member at both addresses</label>'
+            . '<p class="murvc-email-actions"><button type="submit" class="button">Check</button>' . ($after !== '' ? ' ' . $after : '') . '</p>'
+            . '</form>';
+    }
+
+    /** The hidden fields both forms carry. $current: the email the page was drawn with (in the post, never a URL). */
+    private static function email_hidden_fields($user_id, $step, $current) {
+        $user_id = intval($user_id);
+        return '<input type="hidden" name="action" value="' . esc_attr(self::EMAIL_ACTION) . '">'
+            . '<input type="hidden" name="user" value="' . $user_id . '">'
+            . '<input type="hidden" name="step" value="' . esc_attr($step) . '">'
+            . '<input type="hidden" name="current" value="' . esc_attr($current) . '">'
+            . '<input type="hidden" name="_wpnonce" value="' . esc_attr(wp_create_nonce(self::EMAIL_ACTION . '_' . $user_id)) . '">';
+    }
+
+    /**
+     * The Change email flash for this administrator, when it is about the
+     * account being drawn; it is then used up. A flash about someone else is
+     * left to expire.
+     */
+    private static function take_email_flash($actor_id, $user_id) {
+        $key = self::EMAIL_FLASH_PREFIX . intval($actor_id);
+        $flash = get_transient($key);
+        if (!is_array($flash) || !isset($flash['user_id']) || intval($flash['user_id']) !== intval($user_id)) {
+            return null;
+        }
+        delete_transient($key);
+        return $flash;
+    }
+
+    /** Sentences built by TeamOversight_Email_Change::preview() as escaped HTML: only its links survive. */
+    private static function kses_links($html) {
+        return wp_kses((string) $html, array('a' => array('href' => true)));
+    }
+
+    private static function cut_chars($text, $max) {
+        $text = (string) $text;
+        return function_exists('mb_substr') ? mb_substr($text, 0, intval($max), 'UTF-8') : substr($text, 0, intval($max));
+    }
+
     public function render_page() {
         if (!current_user_can('manage_options')) {
             wp_die('Insufficient permissions');
@@ -156,6 +633,8 @@ class TeamOversight_Member_Lookup {
         // The Fee timeline card's season: four digits or nothing (then the
         // person's latest 2027+ season).
         $season = (isset($_GET['season']) && is_string($_GET['season']) && preg_match('/^\d{4}$/D', $_GET['season']) === 1) ? $_GET['season'] : '';
+        // Change email's outcome (2.0.0): shown once, on this person's page only.
+        $email_flash = $user ? self::take_email_flash(get_current_user_id(), $user->ID) : null;
 
         ?>
         <div class="wrap murvc-lookup">
@@ -187,7 +666,7 @@ class TeamOversight_Member_Lookup {
 
             <?php
             if ($user) {
-                $this->render_profile($user, $season);
+                $this->render_profile($user, $season, $email_flash);
             } elseif ($user_id) {
                 echo '<div class="notice notice-error"><p>No account with that ID — it may have been deleted.</p></div>';
             } elseif ($term !== '') {
@@ -448,8 +927,13 @@ class TeamOversight_Member_Lookup {
     // One person
     // ------------------------------------------------------------------
 
-    private function render_profile($user, $season = '') {
+    /**
+     * $email_flash: Change email's flash for this person (2.0.0), shown as
+     * the panel at #email-change above the cards.
+     */
+    private function render_profile($user, $season = '', $email_flash = null) {
         $meta = get_user_meta($user->ID); // one query for the whole profile
+        $email_panel = self::email_panel_html($user, $email_flash);
         $get = function ($key) use ($meta) {
             return isset($meta[$key][0]) ? $meta[$key][0] : '';
         };
@@ -491,6 +975,8 @@ class TeamOversight_Member_Lookup {
 
         <div class="murvc-cards">
 
+            <?php echo $email_panel; // Change email's panel, built from escaped parts. ?>
+
             <?php // Emergency contacts first — the reason most people open this page. ?>
             <div class="murvc-card card-emergency">
                 <h3>Emergency contacts</h3>
@@ -513,7 +999,11 @@ class TeamOversight_Member_Lookup {
             <div class="murvc-card">
                 <h3>Profile</h3>
                 <table class="murvc-kv">
-                    <tr><th>Email</th><td><a href="mailto:<?php echo esc_attr($user->user_email); ?>"><?php echo esc_html($user->user_email); ?></a></td></tr>
+                    <tr class="murvc-email-row"><th>Email</th><td class="murvc-email-cell">
+                        <a href="mailto:<?php echo esc_attr($user->user_email); ?>"><?php echo esc_html($user->user_email); ?></a>
+                        <?php echo self::email_change_html($user, $email_panel === ''); // Built from escaped parts. ?>
+                    </td></tr>
+                    <?php echo self::billing_row_html($user); // Built from escaped parts. ?>
                     <tr><th>Mobile</th><td>
                         <?php if ($get('mobile_number')): ?>
                             <a href="tel:<?php echo esc_attr(TeamOversight_Coach_Portal::phone_tel_href($get('mobile_number'))); ?>"><?php echo esc_html(TeamOversight_Coach_Portal::format_phone($get('mobile_number'))); ?></a>
@@ -562,6 +1052,8 @@ class TeamOversight_Member_Lookup {
                 <h3>Recent activity</h3>
                 <?php $this->render_activity($user); ?>
             </div>
+
+            <?php echo self::email_history_html($user); // Built from escaped parts. ?>
 
         </div>
         <?php
@@ -937,6 +1429,30 @@ class TeamOversight_Member_Lookup {
         .murvc-lookup-head h2 { margin: 0 0 6px; }
         .murvc-lookup-links { margin: 8px 0 0; }
         .murvc-news-form { display: inline-block; margin: 0 4px; }
+
+        /* Change email (2.0.0): a details element, the check panel and the
+           Email history card. Addresses are long, so they may wrap anywhere. */
+        .murvc-email-cell { overflow-wrap: anywhere; }
+        .murvc-email-change { margin: 6px 0 2px; }
+        .murvc-email-change > summary { display: inline-block; list-style: none; cursor: pointer; }
+        .murvc-email-change > summary::-webkit-details-marker { display: none; }
+        .murvc-email-form { margin: 8px 0 0; padding: 8px 10px; max-width: 420px; box-sizing: border-box; background: #f6f7f7; border: 1px solid #dcdcde; border-radius: 4px; }
+        .murvc-email-form label { display: block; margin: 0 0 8px; }
+        .murvc-email-form input[type=email], .murvc-email-form input[type=text] { display: block; width: 100%; max-width: 100%; box-sizing: border-box; margin-top: 2px; }
+        .murvc-email-form .description { display: block; margin: 2px 0 0; font-size: 12px; }
+        .murvc-email-form label.murvc-email-tell { display: flex; gap: 6px; align-items: flex-start; }
+        .murvc-email-form label.murvc-email-tell input { margin-top: 2px; }
+        .murvc-email-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 0; }
+        .murvc-email-panel { border-left: 4px solid #2271b1; overflow-wrap: anywhere; }
+        .murvc-email-panel.is-refused { border-left-color: #d63638; }
+        .murvc-email-panel.is-done { border-left-color: #00a32a; }
+        .murvc-email-panel .notice { margin: 0 0 10px; }
+        .murvc-email-panel p { max-width: 760px; }
+        .murvc-email-fromto { font-size: 14px; margin: 0 0 10px; }
+        .murvc-email-lead { margin: 10px 0 4px; font-weight: 600; }
+        .murvc-email-list { margin: 0 0 10px 18px; list-style: disc; }
+        .murvc-email-history td { vertical-align: top; }
+        .murvc-email-history .murvc-email-check p { margin: 0 0 4px; }
         .murvc-chips { margin: 0; }
         .murvc-chip { display: inline-block; padding: 2px 9px; border-radius: 11px; font-size: 12px; margin-right: 5px; background: #eef1f4; color: #333; }
         .murvc-chip.chip-tier { background: #d8f0dd; color: #14611f; font-weight: 600; }

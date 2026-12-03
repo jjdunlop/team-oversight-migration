@@ -946,6 +946,22 @@ class TeamOversight_Fee_Timeline {
         return array('user_id' => $uid > 0 ? $uid : 0, 'email' => $account_email, 'emails' => $emails);
     }
 
+    /**
+     * 2.0.0: the email a new row of an account is written with: the
+     * account's current email, else $fallback when there is no account id
+     * or the account can't be read. Identity only (no amount, date or role).
+     */
+    private static function current_email($user_id, $fallback) {
+        $user_id = intval($user_id);
+        if ($user_id > 0) {
+            $user = get_userdata($user_id);
+            if ($user && (string) $user->user_email !== '') {
+                return (string) $user->user_email;
+            }
+        }
+        return (string) $fallback;
+    }
+
     /** Every place the person holds in the season: by account id, the email given and the account's email. */
     private static function person_rows($account, $email, $season) {
         return self::owner_rows((object) array('season' => (string) $season, 'user_id' => $account['user_id'], 'email' => (string) $email));
@@ -1338,11 +1354,15 @@ class TeamOversight_Fee_Timeline {
                 $result['conflicts'][] = array('team' => $w['team'], 'role' => $w['role'], 'message' => 'The change could not be recorded, so this place was not saved.');
                 continue;
             }
+            // 2.0.0: the place carries the account's current email (account()
+            // gives it for an account it can read, else the email given), not
+            // the caller's (often the application's). Identity only: the fee
+            // engine finds this row by its user_id either way.
             $inserted = $wpdb->insert(
                 $wpdb->prefix . 'team_assignments',
                 array(
                     'user_id' => $account['user_id'],
-                    'email' => $email,
+                    'email' => $account['user_id'] > 0 ? $account['email'] : $email,
                     'season' => $season,
                     'team' => $w['team'],
                     'role' => $w['role'],
@@ -1710,9 +1730,13 @@ class TeamOversight_Fee_Timeline {
                 'note' => 'from place #' . intval($row->id) . ' (role or team change)',
             ));
             $new_active = ($insert['end'] === null || $insert['end'] > $today) ? 1 : 0;
+            // 2.0.0: the new place carries its account's current email, not
+            // a copy of the old row's (which may be stale); the old row's
+            // email only when there is no account to read. Identity only.
+            $new_uid = intval($row->user_id) > 0 ? intval($row->user_id) : intval($account['user_id']);
             $new_data = array(
-                'user_id' => intval($row->user_id) > 0 ? intval($row->user_id) : $account['user_id'],
-                'email' => (string) $row->email,
+                'user_id' => $new_uid,
+                'email' => self::current_email($new_uid, (string) $row->email),
                 'season' => $season,
                 'team' => $insert['team'],
                 'role' => $insert['role'],

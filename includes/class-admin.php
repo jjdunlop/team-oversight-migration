@@ -1635,9 +1635,17 @@ class TeamOversight_Admin {
         // the season is shown, with its club transfers for 2027 on.
         $transfers = (class_exists('TeamOversight_Transfer_Limits') && TeamOversight_Transfer_Limits::applies($season))
             ? TeamOversight_Transfer_Limits::counts($season, true) : null;
+        // 2.0.0: people are counted by account (a legacy place with no
+        // user_id by its email), so a player who changed their account email,
+        // or holds two places on the team, is one person; accreditations and
+        // invoices are paired with the place by account first (see
+        // accreditation_join_on() and the invoice pairing below). A legacy
+        // place's account is the one its email belongs to (`u`, as in the
+        // invoice pairing).
+        $acc_on = $this->accreditation_join_on('COALESCE(NULLIF(ta.user_id, 0), u.ID)');
         foreach ($teams as $team_code => $team_name) {
             $member_count = intval($wpdb->get_var($wpdb->prepare("
-                SELECT COUNT(DISTINCT ta.email)
+                SELECT COUNT(DISTINCT COALESCE(NULLIF(ta.user_id, 0), ta.email))
                 FROM {$wpdb->prefix}team_assignments ta
                 WHERE ta.team = %s AND ta.season = %s AND ta.is_active = 1
                 AND ta.role = 'playing_member'
@@ -1648,9 +1656,10 @@ class TeamOversight_Admin {
             $total_outstanding = 0;
             if ($member_count > 0) {
                 $accredited_count = $wpdb->get_var($wpdb->prepare("
-                    SELECT COUNT(DISTINCT ta.email)
+                    SELECT COUNT(DISTINCT COALESCE(NULLIF(ta.user_id, 0), ta.email))
                     FROM {$wpdb->prefix}team_assignments ta
-                    JOIN {$wpdb->prefix}team_accreditations acc ON ta.email = acc.email
+                    LEFT JOIN {$wpdb->users} u ON (ta.user_id IS NULL OR ta.user_id = 0) AND u.user_email = ta.email
+                    JOIN {$wpdb->prefix}team_accreditations acc ON {$acc_on}
                     WHERE ta.team = %s AND ta.season = %s AND ta.is_active = 1
                     AND ta.role = 'playing_member'
                     AND acc.vvid IS NOT NULL AND acc.accreditation_list IS NOT NULL
@@ -1658,18 +1667,36 @@ class TeamOversight_Admin {
 
                 $accredited_percentage = round(($accredited_count / $member_count) * 100, 1);
 
-                $outstanding_data = $wpdb->get_row($wpdb->prepare("
-                    SELECT
-                        COUNT(DISTINCT CASE WHEN inv.outstanding_amount > 0 THEN inv.email END) as outstanding_count,
-                        SUM(CASE WHEN inv.outstanding_amount > 0 THEN inv.outstanding_amount ELSE 0 END) as total_outstanding
+                // Each place paired with its invoice as Team Details does
+                // (1.96.4): by user_id when both carry one, by email when
+                // either has none; a legacy place whose email is an account's
+                // takes that account's invoice. People owing are counted by
+                // the same person key as Players, and the amount is summed
+                // once per invoice, so a person with two places on the team
+                // never counts their invoice twice.
+                $pairs = $wpdb->get_results($wpdb->prepare("
+                    SELECT ta.user_id, ta.email, inv.id AS invoice_id, inv.outstanding_amount
                     FROM {$wpdb->prefix}team_assignments ta
-                    LEFT JOIN {$wpdb->prefix}team_invoices inv ON ta.email = inv.email AND inv.season = ta.season
+                    LEFT JOIN {$wpdb->users} u ON (ta.user_id IS NULL OR ta.user_id = 0) AND u.user_email = ta.email
+                    LEFT JOIN {$wpdb->prefix}team_invoices inv ON inv.season = ta.season
+                        AND ((inv.user_id > 0 AND inv.user_id = COALESCE(NULLIF(ta.user_id, 0), u.ID))
+                            OR ((inv.user_id IS NULL OR inv.user_id = 0 OR ta.user_id IS NULL OR ta.user_id = 0) AND inv.email = ta.email))
                     WHERE ta.team = %s AND ta.season = %s AND ta.is_active = 1
                     AND ta.role = 'playing_member'
                 ", $team_code, $season));
+                $owing_people = array();
+                $owing_invoices = array();
+                foreach ((array) $pairs as $pair) {
+                    if ($pair->invoice_id === null || floatval($pair->outstanding_amount) <= 0) {
+                        continue;
+                    }
+                    $uid = intval($pair->user_id);
+                    $owing_people[$uid > 0 ? 'u' . $uid : 'e' . strtolower(trim((string) $pair->email))] = true;
+                    $owing_invoices[intval($pair->invoice_id)] = (int) round(floatval($pair->outstanding_amount) * 100);
+                }
 
-                $outstanding_percentage = round(($outstanding_data->outstanding_count / $member_count) * 100, 1);
-                $total_outstanding = $outstanding_data->total_outstanding ?: 0;
+                $outstanding_percentage = round((count($owing_people) / $member_count) * 100, 1);
+                $total_outstanding = array_sum($owing_invoices) / 100;
             }
 
             $transfer_cell = null;
@@ -1755,6 +1782,35 @@ class TeamOversight_Admin {
     }
     
     /**
+     * 2.0.0: the ON condition joining `acc` (team_accreditations) to a place
+     * `ta`: the place's one accreditation row. $account is the SQL for the
+     * place's account id (NULL when it has none): by default the place's own
+     * user_id; Team Details passes `u.ID` and Team Summary
+     * `COALESCE(NULLIF(ta.user_id, 0), u.ID)`, so a legacy place (no
+     * user_id) whose email is an account's reads as that account. A row
+     * carrying that account's id first; by email only a row with no account
+     * (user_id NULL or 0), so a row that carries another account's id is
+     * never taken by email, not even for a legacy place. One row only (the
+     * account's own first, then the newest), so a person with two rows is
+     * never listed or counted twice. Before the 2.0.0 migration has added the
+     * column it is the old email join.
+     */
+    private function accreditation_join_on($account = 'NULLIF(ta.user_id, 0)') {
+        global $wpdb;
+        if (!TeamOversight_Imports::accreditations_have_user_id()) {
+            return 'acc.email = ta.email';
+        }
+        $table = $wpdb->prefix . 'team_accreditations';
+        return "acc.id = (
+                SELECT a2.id FROM {$table} a2
+                WHERE (a2.user_id > 0 AND a2.user_id = {$account})
+                    OR ((a2.user_id IS NULL OR a2.user_id = 0) AND a2.email = ta.email)
+                ORDER BY CASE WHEN a2.user_id > 0 AND a2.user_id = {$account} THEN 0 ELSE 1 END, a2.id DESC
+                LIMIT 1
+            )";
+    }
+
+    /**
      * 1.92.0 (club decision, 10 Nov 2026): coaches, assistant coaches and team
      * managers, one row per person (account, else email), with every team they
      * hold each role on. A player-coach is counted as a player in Team Summary
@@ -1796,8 +1852,14 @@ class TeamOversight_Admin {
         if (!empty($user_ids)) {
             cache_users($user_ids);
         }
-        // 1.93.1: accreditations are keyed by email, and a place's email can
-        // differ from the account's, so both are looked up.
+        // 1.93.1: a place's email can differ from the account's, so both are
+        // looked up. 2.0.0: an account's accreditation row is found by its
+        // user_id first; only a row with no account (user_id NULL or 0) is
+        // found by email, the account's email first, then the place's, so a
+        // row that carries another account's id never shows here. Someone
+        // with no account is found by their place's email, again only on a
+        // row with no account. Before the 2.0.0 migration every row has no
+        // account, which is the 1.93.1 lookup.
         foreach ($people as $key => $p) {
             $people[$key]['place_email'] = strtolower($p['email']);
             $account = $p['user_id'] > 0 ? get_userdata($p['user_id']) : false;
@@ -1806,17 +1868,51 @@ class TeamOversight_Admin {
             }
         }
         $emails = array_values(array_unique(array_filter($emails, 'strlen')));
-        $accreditations = array();
+        $has_acc_uid = TeamOversight_Imports::accreditations_have_user_id();
+        $acc_by_uid = array();
+        $acc_legacy_by_email = array();
+        $acc_where = array();
+        $acc_args = array();
         if (!empty($emails)) {
-            $placeholders = implode(',', array_fill(0, count($emails), '%s'));
-            foreach ((array) $wpdb->get_results($wpdb->prepare("SELECT email, vvid, accreditation_list FROM {$wpdb->prefix}team_accreditations WHERE LOWER(email) IN ($placeholders)", $emails)) as $acc) {
-                $accreditations[strtolower((string) $acc->email)] = $acc;
+            $acc_where[] = 'LOWER(email) IN (' . implode(',', array_fill(0, count($emails), '%s')) . ')';
+            $acc_args = array_merge($acc_args, $emails);
+        }
+        if ($has_acc_uid && !empty($user_ids)) {
+            $acc_where[] = 'user_id IN (' . implode(',', array_fill(0, count($user_ids), '%d')) . ')';
+            $acc_args = array_merge($acc_args, array_map('intval', $user_ids));
+        }
+        if (!empty($acc_where)) {
+            $acc_cols = $has_acc_uid ? 'id, user_id, email, vvid, accreditation_list' : 'id, 0 AS user_id, email, vvid, accreditation_list';
+            $acc_rows = $wpdb->get_results($wpdb->prepare("SELECT {$acc_cols} FROM {$wpdb->prefix}team_accreditations WHERE " . implode(' OR ', $acc_where) . " ORDER BY id DESC", $acc_args));
+            foreach ((array) $acc_rows as $acc) {
+                $acc_uid = intval($acc->user_id);
+                $acc_email = strtolower((string) $acc->email);
+                if ($acc_uid > 0 && !isset($acc_by_uid[$acc_uid])) {
+                    $acc_by_uid[$acc_uid] = $acc;
+                }
+                if ($acc_uid <= 0 && !isset($acc_legacy_by_email[$acc_email])) {
+                    $acc_legacy_by_email[$acc_email] = $acc;
+                }
             }
         }
         foreach ($people as $key => $p) {
             $user = $p['user_id'] > 0 ? get_userdata($p['user_id']) : false;
             $people[$key]['name'] = $user ? (string) $user->display_name : $p['email'];
             $people[$key]['email'] = $user ? (string) $user->user_email : $p['email'];
+            $acc = null;
+            if ($p['user_id'] > 0) {
+                $account_email = strtolower($people[$key]['email']);
+                if (isset($acc_by_uid[$p['user_id']])) {
+                    $acc = $acc_by_uid[$p['user_id']];
+                } elseif (isset($acc_legacy_by_email[$account_email])) {
+                    $acc = $acc_legacy_by_email[$account_email];
+                } elseif (isset($acc_legacy_by_email[$people[$key]['place_email']])) {
+                    $acc = $acc_legacy_by_email[$people[$key]['place_email']];
+                }
+            } elseif (isset($acc_legacy_by_email[$people[$key]['place_email']])) {
+                $acc = $acc_legacy_by_email[$people[$key]['place_email']];
+            }
+            $people[$key]['acc'] = $acc;
         }
         uasort($people, function ($a, $b) {
             return strcasecmp($a['name'], $b['name']);
@@ -1846,8 +1942,7 @@ class TeamOversight_Admin {
                                     $parts[] = $label . ': ' . implode(', ', array_keys($p['roles'][$role]));
                                 }
                             }
-                            $acc = isset($accreditations[strtolower($p['email'])]) ? $accreditations[strtolower($p['email'])]
-                                : (isset($accreditations[$p['place_email']]) ? $accreditations[$p['place_email']] : null);
+                            $acc = $p['acc'];
                             ?>
                             <tr>
                                 <td><strong><?php echo esc_html($p['name']); ?></strong></td>
@@ -1877,7 +1972,11 @@ class TeamOversight_Admin {
         
         $database = new TeamOversight_Database();
         $teams = $database->get_teams($season);
-        
+        // 2.0.0: the place's accreditation row by account first (accreditation_join_on()).
+        // `u` is the place's account (a legacy place's by its email), joined
+        // before `acc` below.
+        $acc_on = $this->accreditation_join_on('u.ID');
+
         ?>
         <div>
             <h2>Team Details</h2>
@@ -1887,7 +1986,8 @@ class TeamOversight_Admin {
                 // email only when the row has none (a legacy row), so a player
                 // who changed their account email after the place was written
                 // stays listed; their invoice is the account's (by email only
-                // when either row has no user_id, as before).
+                // when either row has no user_id, as before). 2.0.0: their
+                // accreditation the same way.
                 $team_members = $wpdb->get_results($wpdb->prepare("
                     SELECT 
                         ta.email,
@@ -1904,7 +2004,7 @@ class TeamOversight_Admin {
                         um_birthdate.meta_value as birth_date
                     FROM {$wpdb->prefix}team_assignments ta
                     JOIN {$wpdb->users} u ON (ta.user_id = u.ID OR ((ta.user_id IS NULL OR ta.user_id = 0) AND ta.email = u.user_email))
-                    LEFT JOIN {$wpdb->prefix}team_accreditations acc ON ta.email = acc.email
+                    LEFT JOIN {$wpdb->prefix}team_accreditations acc ON {$acc_on}
                     LEFT JOIN {$wpdb->prefix}team_invoices inv ON inv.season = ta.season
                         AND ((inv.user_id > 0 AND inv.user_id = u.ID)
                             OR ((inv.user_id IS NULL OR inv.user_id = 0 OR ta.user_id IS NULL OR ta.user_id = 0) AND inv.email = ta.email))

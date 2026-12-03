@@ -93,6 +93,9 @@ class TeamOversight_Log {
                 // Keep it up (1.98.0): the game switched on or off, its page set, and a score removed
                 // from the boards (the player in context).
                 'keep_it_up' => 'Keep it up',
+                // 2.0.0: an account's email changed and the club's records followed it (how it was changed and how
+                // many records; never an address), or could not yet (the daily check finishes it).
+                'email_change' => 'Account email changed',
             ),
         );
 

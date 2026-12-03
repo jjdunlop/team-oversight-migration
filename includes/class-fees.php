@@ -5173,6 +5173,18 @@ class TeamOversight_Fees {
                 $out['id'] = intval($existing->id);
                 return $out;
             }
+            // 2.0.0: an invoice with an account is written with the account's
+            // current email (generate_invoice() passes the caller's, which can
+            // be an older copy); the email given only when there is no
+            // account or it can't be read. Identity only: the lookup above,
+            // the lock, the amount and the reference are as before.
+            $row_email = $email;
+            if ($user_id > 0) {
+                $account = get_userdata($user_id);
+                if ($account && (string) $account->user_email !== '') {
+                    $row_email = (string) $account->user_email;
+                }
+            }
             $ref_lock = 'murvc_invref_' . md5($wpdb->prefix . '|' . $season);
             $ref_got = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 10)', $ref_lock));
             try {
@@ -5182,7 +5194,7 @@ class TeamOversight_Fees {
                     $wpdb->prefix . 'team_invoices',
                     array(
                         'user_id' => $user_id > 0 ? $user_id : null,
-                        'email' => $email,
+                        'email' => $row_email,
                         'name' => $name,
                         'season' => $season,
                         'invoice_amount' => $amount,

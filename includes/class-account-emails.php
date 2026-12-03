@@ -447,6 +447,23 @@ class TeamOversight_Account_Emails {
                         </div>
                     <?php endforeach; ?>
                 </div>
+                <?php if (class_exists('TeamOversight_Email_Change')): $change_on = TeamOversight_Email_Change::notice_on(); ?>
+                    <div id="email-change-notice" style="border: 1px solid #dcdcde; border-radius: 4px; padding: 12px 14px; margin-top: 15px; max-width: 900px; <?php echo $change_on ? '' : 'background: #f6f7f7;'; ?>">
+                        <p style="font-size: 14px; margin: 0;">
+                            <strong>Email changed</strong>
+                            <span style="font-size: 12px; color: <?php echo $change_on ? '#1a7a2e' : '#646970'; ?>;"> · <?php echo $change_on ? 'on' : 'off'; ?></span>
+                        </p>
+                        <p class="description" style="margin: 4px 0 8px;">
+                            Sent by Club Manager, not Ultimate Member. When an account's email changes, the old address gets a short club email saying so, showing only the first letter and the domain of the new address (for example j…@gmail.com). A reply goes to the fee reminders' Reply-To, or Ultimate Member's From address when that is blank.
+                            While this is ticked, WordPress's own plain email about the change is not sent. A change made with Member Lookup's Change email never sends WordPress's email, so with this unticked nothing goes to the old address from there. The club email never goes for a change of letter case only. Its words are fixed.
+                        </p>
+                        <label>
+                            <input type="checkbox" name="email_change_notice" value="1" <?php checked($change_on); ?>>
+                            Tell the member at their old address when their account email changes
+                        </label>
+                        <input type="hidden" name="email_change_notice_shown" value="1">
+                    </div>
+                <?php endif; ?>
                 <p>
                     <input type="submit" class="button button-primary" value="Save Account Emails">
                     <input type="hidden" name="action" value="save_account_email_settings">
@@ -484,6 +501,11 @@ class TeamOversight_Account_Emails {
             }
         }
         update_option(self::TEXT_OPTION, $texts);
+        // 2.0.0: the Email changed tick, only when the form drew it (a page opened before 2.0.0 leaves it as it is).
+        // Stored '1' or '0'; no row at all means on.
+        if (!empty($_POST['email_change_notice_shown']) && class_exists('TeamOversight_Email_Change')) {
+            update_option(TeamOversight_Email_Change::NOTICE_OPTION, !empty($_POST['email_change_notice']) ? '1' : '0');
+        }
         if ($warnings) {
             echo '<div class="notice notice-warning"><p>' . implode('<br>', array_map('esc_html', $warnings)) . '</p></div>';
         }

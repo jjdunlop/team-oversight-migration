@@ -109,8 +109,11 @@ class TeamOversight_Account_Merge {
      * table => array(user column, email column ('' = leave the email as
      * history), name column, season column). A row belongs to an account
      * when user_id = ID, or user_id is empty and email = the account email.
+     * Public since 2.0.0: TeamOversight_Email_Change rewrites and adopts the
+     * same tables when an account's email changes, so a table added here for
+     * merges is covered there too.
      */
-    private static function person_tables() {
+    public static function person_tables() {
         return array(
             'team_assignments' => array('user_id', 'email', '', 'season'),
             'team_invoices' => array('user_id', 'email', 'name', 'season'),
@@ -189,7 +192,23 @@ class TeamOversight_Account_Merge {
             // two rows for a month; every board takes the best per account) and who removed one.
             array('team_keep_it_up_scores', 'user_id'),
             array('team_keep_it_up_scores', 'removed_by'),
+            // 2.0.0: the email change journal (whose addresses they were, and who changed them), and a coach
+            // accreditation's account (its email is Volleyball Victoria's copy and is never rewritten).
+            array('team_email_changes', 'user_id'),
+            array('team_email_changes', 'changed_by'),
+            array('team_accreditations', 'user_id'),
         );
+    }
+
+    /** Does $table have $column? (2.0.0: team_accreditations.user_id is added by the migration.) Cached per request. */
+    private static function has_column($table, $column) {
+        global $wpdb;
+        static $cache = array();
+        $key = $table . '.' . $column;
+        if (!isset($cache[$key])) {
+            $cache[$key] = self::table_exists($table) && !empty($wpdb->get_results($wpdb->prepare("SHOW COLUMNS FROM `$table` LIKE %s", $column)));
+        }
+        return $cache[$key];
     }
 
     /**
@@ -266,6 +285,9 @@ class TeamOversight_Account_Merge {
                 'team_oversight_selected_season', 'email_users_accept_notifications', 'email_users_accept_mass_emails',
                 'acf_user_settings', 'account_status', 'description_html', '_wc_email_verified_' . rtrim($wpdb->get_blog_prefix(), '_'),
                 '_wc_email_verification_key_' . rtrim($wpdb->get_blog_prefix(), '_'),
+                // 2.0.0: the address the email follow-through last handled belongs to that account's own email
+                // (copied onto the kept account, the daily check would read it as an email change).
+                'murvc_email_seen',
             ));
         }
         if (isset($exact[$key])) {
@@ -996,8 +1018,11 @@ class TeamOversight_Account_Merge {
                     'team_coach_profiles' => 'Coach profile link',
                     'team_mailout_recipients' => 'Club mailouts received',
                     'team_keep_it_up_scores' => 'Keep it up scores',
+                    // 2.0.0. The accreditation count is set again below (rows by account and rows with none).
+                    'team_email_changes' => 'Email changes recorded',
+                    'team_accreditations' => 'VV accreditation rows',
                 );
-                $key = isset($label[$short]) && $col !== 'granted_by' && $col !== 'actor_id' && $col !== 'marked_by' && $col !== 'removed_by' ? $label[$short] : 'Other club records (staff columns)';
+                $key = isset($label[$short]) && $col !== 'granted_by' && $col !== 'actor_id' && $col !== 'marked_by' && $col !== 'removed_by' && $col !== 'changed_by' ? $label[$short] : 'Other club records (staff columns)';
                 $moves[$key] = (isset($moves[$key]) ? $moves[$key] : 0) + $n;
             }
         }
@@ -1011,10 +1036,18 @@ class TeamOversight_Account_Merge {
         }
         $acc = $wpdb->prefix . 'team_accreditations';
         if (self::table_exists($acc)) {
-            $has_keep = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM `$acc` WHERE email = %s", $keep->user_email));
+            // 2.0.0: an accreditation belongs to an account by user_id, or (a row with no account) by its email.
+            $acc_ids = self::has_column($acc, 'user_id');
+            $acc_count = function ($u) use ($wpdb, $acc, $acc_ids) {
+                if ($acc_ids) {
+                    return (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM `$acc` WHERE user_id = %d OR ((user_id IS NULL OR user_id = 0) AND email = %s)", $u->ID, $u->user_email));
+                }
+                return (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM `$acc` WHERE email = %s", $u->user_email));
+            };
+            $has_keep = $acc_count($keep);
             $n = 0;
             foreach ($extras as $e) {
-                $mine = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM `$acc` WHERE email = %s", $e->user_email));
+                $mine = $acc_count($e);
                 if ($mine && ($has_keep || $n)) {
                     $blockers[] = 'More than one of these accounts has a Volleyball Victoria accreditation row. Sort that out first.';
                 }
@@ -1296,7 +1329,12 @@ class TeamOversight_Account_Merge {
         }
     }
 
-    private static function lock_name() {
+    /**
+     * The merge's named lock. Public since 2.0.0: an email change's
+     * follow-through (TeamOversight_Email_Change) takes the same lock, so a
+     * merge and an email change never write one person's rows at once.
+     */
+    public static function lock_name() {
         global $wpdb;
         return self::LOCK . '_' . $wpdb->prefix;
     }
@@ -1591,11 +1629,15 @@ class TeamOversight_Account_Merge {
             }
         }
 
+        // 2.0.0: an accreditation's email is Volleyball Victoria's copy and is never rewritten to the kept account's.
+        // A row carrying an account follows it through id_columns() above; a row with no account whose email is a
+        // merged account's email is given the kept account here, recorded like every merge write so undo takes it
+        // off again.
         $acc = $wpdb->prefix . 'team_accreditations';
-        if (self::table_exists($acc)) {
+        if (self::table_exists($acc) && self::has_column($acc, 'user_id')) {
             foreach ($extras as $e) {
-                $rows = $wpdb->get_results($wpdb->prepare("SELECT id, email FROM `$acc` WHERE email = %s", $e->user_email), ARRAY_A);
-                self::repoint($acc, 'email', 'id', $rows, $keep->user_email);
+                $rows = $wpdb->get_results($wpdb->prepare("SELECT id, user_id FROM `$acc` WHERE (user_id IS NULL OR user_id = 0) AND email = %s", $e->user_email), ARRAY_A);
+                self::repoint($acc, 'user_id', 'id', $rows, $keep->ID);
             }
         }
 
@@ -2170,6 +2212,45 @@ class TeamOversight_Account_Merge {
                 $skipped[] = "the kept account's profile (this merge kept no record of what it changed there)";
             }
 
+            // 2.0.0: the email follow-through rewrites the copy on every row
+            // carrying the kept account's id to that account's current
+            // address, the rows this merge moved included. So an email copy
+            // the merge wrote may now hold an address the kept account took
+            // after the merge. While the row still carries the kept account's
+            // id (the changes run in reverse, so a row's email goes back
+            // before its id does), such a copy counts as the merge left it.
+            // Its addresses: the stored one now and every new address its
+            // email journal recorded since the merge.
+            $email_cols = array($wpdb->prefix . 'team_attendance' => array('user_id', 'email'));
+            foreach ($tables as $short => $cols) {
+                if (isset($cols[1]) && $cols[1] !== '') {
+                    $email_cols[$wpdb->prefix . $short] = array($cols[0] !== '' ? $cols[0] : 'user_id', $cols[1]);
+                }
+            }
+            $keep_addresses = array();
+            $suppress = $wpdb->suppress_errors(true);
+            try {
+                $keep_now = (string) $wpdb->get_var($wpdb->prepare("SELECT user_email FROM {$wpdb->users} WHERE ID = %d", $keep_id));
+                if ($keep_now !== '') {
+                    $keep_addresses[$keep_now] = true;
+                }
+                $journal = $wpdb->prefix . 'team_email_changes';
+                if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($journal)))) {
+                    $since_addresses = $wpdb->get_col($wpdb->prepare(
+                        "SELECT DISTINCT new_email FROM `$journal` WHERE user_id = %d AND created_at >= %s",
+                        $keep_id, (string) $row['created_at']
+                    ));
+                    foreach ((array) $since_addresses as $a) {
+                        if ((string) $a !== '') {
+                            $keep_addresses[(string) $a] = true;
+                        }
+                    }
+                }
+            } finally {
+                $wpdb->suppress_errors($suppress);
+            }
+            $keep_addresses = array_keys($keep_addresses);
+
             // Rows back where they were (only if still as the merge left them).
             foreach (array_reverse($backup['changes']) as $c) {
                 list($table, $pk_col, $pk, $col, $old, $new) = $c;
@@ -2180,6 +2261,21 @@ class TeamOversight_Account_Merge {
                     $n = $wpdb->query($wpdb->prepare("UPDATE `$table` SET `$col` = NULL WHERE `$pk_col` = %s AND `$col` = %s", $pk, $new));
                 } else {
                     $n = $wpdb->query($wpdb->prepare("UPDATE `$table` SET `$col` = %s WHERE `$pk_col` = %s AND `$col` = %s", $old, $pk, $new));
+                }
+                if (!$n && $old !== null && !empty($keep_addresses) && isset($email_cols[$table]) && $email_cols[$table][1] === $col) {
+                    // The copy the follow-through wrote since: the kept
+                    // account's address, on a row still carrying its id.
+                    $ucol = $email_cols[$table][0];
+                    $in = implode(', ', array_fill(0, count($keep_addresses), '%s'));
+                    $suppress = $wpdb->suppress_errors(true);
+                    try {
+                        $n = $wpdb->query($wpdb->prepare(
+                            "UPDATE `$table` SET `$col` = %s WHERE `$pk_col` = %s AND `$ucol` = %d AND `$col` IN ($in)",
+                            array_merge(array($old, $pk, $keep_id), $keep_addresses)
+                        ));
+                    } finally {
+                        $wpdb->suppress_errors($suppress);
+                    }
                 }
                 if ($n) {
                     $restored++;

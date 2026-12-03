@@ -2,7 +2,7 @@
 /**
  * Plugin Name: MURVC Club Manager
  * Description: MURVC club management: membership tiers and reporting (Club Membership), VVL trials, selections, assignments, fees and readiness (VVL Oversight), casual program attendance (Club Programs), coach profiles (Coaches), the club's policies and AGM papers (Club documents), and the Keep it up volleyball game with its members' leaderboard.
- * Version: 1.99.8
+ * Version: 2.0.0
  * Author: MURVC
  * Requires at least: 5.0
  * Requires PHP: 7.4
@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('TEAM_OVERSIGHT_VERSION', '1.99.8');
+define('TEAM_OVERSIGHT_VERSION', '2.0.0');
 define('TEAM_OVERSIGHT_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('TEAM_OVERSIGHT_PLUGIN_URL', plugin_dir_url(__FILE__));
 
@@ -65,8 +65,10 @@ function team_oversight_create_tables() {
                 accreditation_list text DEFAULT NULL,
                 payment_status varchar(100) DEFAULT NULL,
                 payment_date date DEFAULT NULL,
+                user_id bigint(20) unsigned DEFAULT NULL,
                 PRIMARY KEY (id),
-                KEY email (email)
+                KEY email (email),
+                KEY user_id (user_id)
             ) $charset_collate;
         ",
         'team_invoices' => "
@@ -289,6 +291,9 @@ function team_oversight_create_tables() {
     foreach (TeamOversight_Keep_It_Up::tables_sql() as $short => $sql) {
         $tables[$short] = $sql;
     }
+    // 2.0.0: the email change journal (one row per change of an account's email and what followed it).
+    require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-email-change.php';
+    $tables['team_email_changes'] = TeamOversight_Email_Change::table_sql();
 
     require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
 
@@ -353,6 +358,9 @@ function team_oversight_init() {
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-duplicates.php';
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-account-merge.php';
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-duplicates-page.php';
+    // 2.0.0: a member's email follows their account (the follow-through on every change of user_email, the
+    // journal, the notices, the daily check, the WooCommerce and REST guards; Member Lookup's Change email uses it).
+    require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-email-change.php';
     // 1.76.0: offers, committee approval and deposits (2027 season on).
     // 1.79.0: offers are how selection works from 2027, with no switch; the
     // one-off upgrade (TeamOversight_Offers::maybe_upgrade()) runs on init.
@@ -389,6 +397,8 @@ function team_oversight_init() {
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-keep-it-up-admin.php';
     if (defined('WP_CLI') && WP_CLI) {
         require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-account-merge-cli.php';
+        // 2.0.0: wp club-manager email backfill|history|sweep.
+        require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-email-change-cli.php';
     }
 
     // Initialize components. Fees and Database add their hooks once, statically (1.78.0): `new` of either is harmless anywhere.
@@ -418,6 +428,9 @@ function team_oversight_init() {
     TeamOversight_Duplicates::register_hooks();
     TeamOversight_Account_Merge::register_hooks();
     TeamOversight_Duplicates_Page::register_hooks();
+    // 2.0.0: the email follow-through (profile_update), the seen meta on a new account, the journal's cleanup when an
+    // account is deleted, the notices, the daily check on the membership cron, and the WooCommerce and REST guards. Added once.
+    TeamOversight_Email_Change::register_hooks();
     // 1.76.0: offers. Each is static and adds its hooks once per request;
     // every hook is added only if its method exists, so a class whose
     // builder has not filled it in yet registers nothing.

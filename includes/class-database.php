@@ -6,6 +6,11 @@ if (!defined('ABSPATH')) {
 
 class TeamOversight_Database {
 
+    /** 2.0.0: the one-off step that gave existing coach accreditation rows their account (autoloaded flag, written last). */
+    const ACCREDITATION_IDS_OPTION = 'team_oversight_accreditation_ids';
+    /** 2.0.0: the one-off fill of every account's TeamOversight_Email_Change::SEEN_META (autoloaded flag, written last). */
+    const EMAIL_SEEN_FILLED_OPTION = 'team_oversight_email_seen_filled';
+
     private static $shared = null;
     private static $hooks_registered = false;
 
@@ -683,12 +688,175 @@ class TeamOversight_Database {
                 ADD COLUMN requoted_at datetime DEFAULT NULL AFTER requote_count");
         }
 
+        // 2.0.0: a member's email follows their account (TeamOversight_Email_Change). The journal of email changes
+        // (behind its SHOW TABLES check); a coach accreditation's account (one guarded ALTER: the column and its key;
+        // the row's email stays Volleyball Victoria's copy); then two one-off data steps, each behind its own
+        // autoloaded flag option written last (one option read once done) and under its own named lock: the
+        // accreditations' accounts, and the address each account's email follow-through has seen. A normal load
+        // issues no CREATE or ALTER.
+        if (class_exists('TeamOversight_Email_Change') && !$wpdb->get_var("SHOW TABLES LIKE '{$wpdb->prefix}team_email_changes'")) {
+            require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
+            dbDelta(TeamOversight_Email_Change::table_sql());
+        }
+        $acc_table = $wpdb->prefix . 'team_accreditations';
+        if ($wpdb->get_var("SHOW TABLES LIKE '{$acc_table}'") && empty($wpdb->get_results("SHOW COLUMNS FROM {$acc_table} LIKE 'user_id'"))) {
+            $wpdb->query("ALTER TABLE {$acc_table} ADD COLUMN user_id bigint(20) unsigned DEFAULT NULL, ADD KEY user_id (user_id)");
+        }
+        if (!get_option(self::ACCREDITATION_IDS_OPTION)) {
+            self::backfill_accreditation_ids();
+        }
+        if (!get_option(self::EMAIL_SEEN_FILLED_OPTION) && class_exists('TeamOversight_Email_Change')) {
+            self::fill_email_seen_once();
+        }
+
         // 1.87.0: from 2027 JPL and YSL are separate fee classes (club decision, 4 Nov 2026). The one-off data step
         // (TeamOversight_Fees::split_jpl_ysl()) runs once per site behind its own autoloaded flag (one option read
         // once done); a season keeps the one JPL/YSL class until the step has split it. Last, so every table it
         // reads exists.
         if (class_exists('TeamOversight_Fees') && method_exists('TeamOversight_Fees', 'split_jpl_ysl')) {
             TeamOversight_Fees::split_jpl_ysl();
+        }
+    }
+
+    /**
+     * 2.0.0: a flag option read straight from the database (a request that
+     * waited for the lock must not trust its own cached "not set yet").
+     */
+    private static function option_stored($name) {
+        global $wpdb;
+        return $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1", $name)) !== null;
+    }
+
+    /**
+     * 2.0.0, once per site: give each coach accreditation row with no account
+     * the account it belongs to. First by its VV ID against the `murvc_vvid`
+     * user meta, only when exactly one account holds that VV ID; else by the
+     * row's email equal to an account's email (ignoring case, exactly one
+     * account); otherwise the row is left with none (it is still read by its
+     * email, the house rule for a row with no account). Only user_id is
+     * written (compare-and-set, so a row given an account meanwhile is left
+     * alone); the email stays Volleyball Victoria's copy. Under a named lock;
+     * the flag is written last, so a request that stops part way is finished
+     * by the next one.
+     */
+    private static function backfill_accreditation_ids() {
+        global $wpdb;
+        $acc = $wpdb->prefix . 'team_accreditations';
+        if (!$wpdb->get_var("SHOW TABLES LIKE '{$acc}'") || empty($wpdb->get_results("SHOW COLUMNS FROM {$acc} LIKE 'user_id'"))) {
+            return; // the column first (the next request tries again)
+        }
+        $lock = 'murvc_accreditation_ids_' . md5($wpdb->prefix);
+        if ((string) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 0)', $lock)) !== '1') {
+            return; // another request is doing it
+        }
+        // The queries below carry addresses: a failing one must not be
+        // written to the PHP error log.
+        $suppress = $wpdb->suppress_errors(true);
+        try {
+            if (self::option_stored(self::ACCREDITATION_IDS_OPTION)) {
+                return;
+            }
+            $rows = $wpdb->get_results("SELECT id, email, vvid FROM {$acc} WHERE user_id IS NULL OR user_id = 0 ORDER BY id", ARRAY_A);
+            if ($wpdb->last_error !== '') {
+                return;
+            }
+            $by_vvid = array();
+            $vv_rows = $wpdb->get_results($wpdb->prepare(
+                "SELECT m.user_id, m.meta_value FROM {$wpdb->usermeta} m JOIN {$wpdb->users} u ON u.ID = m.user_id WHERE m.meta_key = %s",
+                'murvc_vvid'
+            ), ARRAY_A);
+            foreach ((array) $vv_rows as $m) {
+                $vvid = trim((string) $m['meta_value']);
+                if ($vvid !== '') {
+                    $by_vvid[$vvid][(int) $m['user_id']] = true;
+                }
+            }
+            $emails = array();
+            foreach ((array) $rows as $r) {
+                $e = strtolower(trim((string) $r['email']));
+                if ($e !== '') {
+                    $emails[$e] = true;
+                }
+            }
+            $by_email = array();
+            foreach (array_chunk(array_keys($emails), 200) as $chunk) {
+                $found = $wpdb->get_results($wpdb->prepare(
+                    "SELECT ID, user_email FROM {$wpdb->users} WHERE user_email IN (" . implode(',', array_fill(0, count($chunk), '%s')) . ')',
+                    $chunk
+                ), ARRAY_A);
+                foreach ((array) $found as $u) {
+                    $by_email[strtolower(trim((string) $u['user_email']))][(int) $u['ID']] = true;
+                }
+            }
+            $counts = array('by_vvid' => 0, 'by_email' => 0, 'left' => 0);
+            foreach ((array) $rows as $r) {
+                $uid = 0;
+                $how = '';
+                $vvid = trim((string) $r['vvid']);
+                $email = strtolower(trim((string) $r['email']));
+                if ($vvid !== '' && isset($by_vvid[$vvid]) && count($by_vvid[$vvid]) === 1) {
+                    $uid = (int) key($by_vvid[$vvid]);
+                    $how = 'by_vvid';
+                } elseif ($email !== '' && isset($by_email[$email]) && count($by_email[$email]) === 1) {
+                    $uid = (int) key($by_email[$email]);
+                    $how = 'by_email';
+                }
+                if ($uid <= 0) {
+                    $counts['left']++;
+                    continue;
+                }
+                $done = $wpdb->query($wpdb->prepare("UPDATE {$acc} SET user_id = %d WHERE id = %d AND (user_id IS NULL OR user_id = 0)", $uid, (int) $r['id']));
+                if ($done === false) {
+                    return; // the next request tries again (the rows written so far are not written twice)
+                }
+                if ($done) {
+                    $counts[$how]++;
+                }
+            }
+            update_option(self::ACCREDITATION_IDS_OPTION, array_merge(array(
+                'done' => 1,
+                'at' => current_time('mysql'),
+                'version' => defined('TEAM_OVERSIGHT_VERSION') ? TEAM_OVERSIGHT_VERSION : '',
+            ), $counts), true);
+        } catch (\Throwable $e) {
+            return; // the next request tries again
+        } finally {
+            $wpdb->suppress_errors($suppress);
+            $wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
+        }
+    }
+
+    /**
+     * 2.0.0, once per site: every account's TeamOversight_Email_Change::
+     * SEEN_META set to its email in lower case (one INSERT ... SELECT for the
+     * accounts that have none: TeamOversight_Email_Change::fill_seen_meta()),
+     * so the daily check can tell when an email changed without the
+     * follow-through. Under a named lock; the autoloaded flag is written last.
+     */
+    private static function fill_email_seen_once() {
+        global $wpdb;
+        $lock = 'murvc_email_seen_fill_' . md5($wpdb->prefix);
+        if ((string) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 0)', $lock)) !== '1') {
+            return; // another request is filling it
+        }
+        try {
+            if (self::option_stored(self::EMAIL_SEEN_FILLED_OPTION)) {
+                return;
+            }
+            $filled = TeamOversight_Email_Change::fill_seen_meta();
+            if ($filled === false) {
+                return; // the next request tries again
+            }
+            update_option(self::EMAIL_SEEN_FILLED_OPTION, array(
+                'done' => 1,
+                'at' => current_time('mysql'),
+                'filled' => (int) $filled,
+                'version' => defined('TEAM_OVERSIGHT_VERSION') ? TEAM_OVERSIGHT_VERSION : '',
+            ), true);
+        } catch (\Throwable $e) {
+            return; // the next request tries again
+        } finally {
+            $wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
         }
     }
 
@@ -970,8 +1138,10 @@ class TeamOversight_Database {
                     accreditation_list text DEFAULT NULL,
                     payment_status varchar(100) DEFAULT NULL,
                     payment_date date DEFAULT NULL,
+                    user_id bigint(20) unsigned DEFAULT NULL,
                     PRIMARY KEY (id),
-                    KEY email (email)
+                    KEY email (email),
+                    KEY user_id (user_id)
                 ) $charset_collate;
             ",
             'team_invoices' => "
@@ -1179,6 +1349,10 @@ class TeamOversight_Database {
             foreach (TeamOversight_Keep_It_Up::tables_sql() as $short => $sql) {
                 $tables[$short] = $sql;
             }
+        }
+        // 2.0.0: the email change journal.
+        if (class_exists('TeamOversight_Email_Change')) {
+            $tables['team_email_changes'] = TeamOversight_Email_Change::table_sql();
         }
 
         require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
