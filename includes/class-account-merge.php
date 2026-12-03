@@ -287,7 +287,7 @@ class TeamOversight_Account_Merge {
                 '_wc_email_verification_key_' . rtrim($wpdb->get_blog_prefix(), '_'),
                 // 2.0.0: the address the email follow-through last handled belongs to that account's own email
                 // (copied onto the kept account, the daily check would read it as an email change).
-                'murvc_email_seen',
+                'murvc_email_seen', 'murvc_email_adopt_pending',
             ));
         }
         if (isset($exact[$key])) {

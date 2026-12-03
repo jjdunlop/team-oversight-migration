@@ -119,6 +119,14 @@ if (!defined('ABSPATH')) {
 class TeamOversight_Email_Change {
 
     const SEEN_META = 'murvc_email_seen';
+    /**
+     * The lower-cased old address of an administrator's change (an
+     * ADOPT_ROUTES route) that didn't finish: it met a busy lock or a step
+     * failed. The daily check then joins the rows with no account under that
+     * address as the administrator's change would have. Deleted when
+     * SEEN_META is written. Never copied by the account merge.
+     */
+    const ADOPT_PENDING_META = 'murvc_email_adopt_pending';
     const NOTICE_OPTION = 'team_oversight_email_change_notice';
     const LOG_TYPE = 'email_change';
     const ACTION = 'murvc_account_email_changed';
@@ -434,8 +442,13 @@ class TeamOversight_Email_Change {
         $new_notice = 'none';
         $queued = array();
         try {
-            if (!$case_only && $route !== 'sweep' && is_email($old)) {
+            // Not when the email was blanked (there is no new address to
+            // point to; the change that sets one tells them).
+            if (!$case_only && $route !== 'sweep' && is_email($old) && is_email($new)) {
                 if (!$tell) {
+                    $notice = 'not_told';
+                } elseif ($route === 'cli' && has_filter('send_email_change_email', '__return_false') !== false) {
+                    // wp user update --skip-email: the operator asked for no email.
                     $notice = 'not_told';
                 } elseif (!self::notice_on()) {
                     $notice = 'off';
@@ -483,8 +496,17 @@ class TeamOversight_Email_Change {
             $granted = false;
         }
         if (!$granted) {
+            // Seen meta untouched, so the daily check retries; an
+            // administrator's change also leaves the adopt marker, so the
+            // check joins its rows with no account as this run would have.
+            if (!$case_only && in_array($route, self::ADOPT_ROUTES, true)) {
+                try {
+                    update_user_meta($user_id, self::ADOPT_PENDING_META, strtolower($old));
+                } catch (Throwable $e) {
+                    // The check then only lists those rows.
+                }
+            }
             $wpdb->suppress_errors($suppress);
-            // Seen meta untouched, so the daily check retries.
             self::log($user_id, 'Account email changed; club records not updated yet (another merge or email change was running). The daily check will finish it.');
             self::$last_outcome['busy'] = true;
             return 0;
@@ -506,7 +528,8 @@ class TeamOversight_Email_Change {
             $seen_now = self::stored_seen($user_id);
             $skip = '';
             if ($stored === '') {
-                $skip = 'gone';
+                $exists = (int) $wpdb->get_var($wpdb->prepare("SELECT ID FROM {$wpdb->users} WHERE ID = %d", $user_id)) > 0;
+                $skip = $exists ? 'blank' : 'gone';
             } elseif ($route === 'sweep' && $seen_now !== '' && strtolower($seen_now) === strtolower($stored)) {
                 $skip = 'done'; // another follow-through finished it meanwhile
             } else {
@@ -523,6 +546,10 @@ class TeamOversight_Email_Change {
             if ($skip !== '') {
                 if ($skip === 'gone') {
                     self::log($user_id, 'Account email changed, but the account was gone before its club records could be updated.');
+                } elseif ($skip === 'blank' && $route !== 'sweep') {
+                    // Seen meta stays, so the change that sets an address
+                    // follows through from the one before the blank.
+                    self::log($user_id, 'Account email was cleared; club records keep their address until a new one is set.');
                 }
                 self::$last_outcome['skipped'] = true;
                 return 0;
@@ -533,6 +560,16 @@ class TeamOversight_Email_Change {
             // an administrator's change; a member's own change (and the daily
             // check) lists them as old_address_rows_left.
             $adopt = !$case_only && in_array($route, self::ADOPT_ROUTES, true);
+            // The daily check finishing an administrator's change that met a
+            // busy lock or a failed step joins them as that change would have
+            // (the marker names the address it was leaving).
+            $pending = '';
+            if ($route === 'sweep' && !$case_only) {
+                $pending = self::stored_meta($user_id, self::ADOPT_PENDING_META);
+                if ($pending !== '' && $pending === strtolower($old)) {
+                    $adopt = true;
+                }
+            }
             $leave = !$case_only && !$adopt;
             // An earlier change is still unfinished when the seen address is
             // neither this change's old address nor its new one (it met a busy
@@ -620,6 +657,28 @@ class TeamOversight_Email_Change {
                     update_user_meta($user_id, self::SEEN_META, strtolower($new));
                 } catch (Throwable $e) {
                     $failed = true;
+                }
+                if (!$failed && $pending !== '') {
+                    try {
+                        delete_user_meta($user_id, self::ADOPT_PENDING_META);
+                    } catch (Throwable $e) {
+                        // A stale marker only matters while its address is the seen one.
+                    }
+                } elseif (!$failed && $route !== 'sweep' && metadata_exists('user', $user_id, self::ADOPT_PENDING_META)) {
+                    try {
+                        delete_user_meta($user_id, self::ADOPT_PENDING_META);
+                    } catch (Throwable $e) {
+                        // As above.
+                    }
+                }
+            }
+            // An administrator's change that failed part way: the daily check
+            // runs it again and joins its rows with no account as it would have.
+            if ($failed && $adopt && $seen_ok) {
+                try {
+                    update_user_meta($user_id, self::ADOPT_PENDING_META, strtolower($old));
+                } catch (Throwable $e) {
+                    // The check then only lists those rows.
                 }
             }
             self::$last_outcome['failed'] = $failed;
@@ -886,6 +945,7 @@ class TeamOversight_Email_Change {
             $adopt = array('team_invoices' => $adopt['team_invoices']) + $adopt;
         }
         $blocked = array();
+        $joined = array();
         $left = array();
 
         foreach ($adopt as $short => $ids) {
@@ -956,11 +1016,29 @@ class TeamOversight_Email_Change {
                     }
                     if ($n === false) {
                         $failed_ids[] = $id;
+                        // A legacy invoice that couldn't be joined stops its
+                        // season like one that was stopped: its other rows
+                        // stay with it, never split from it.
+                        if ($short === 'team_invoices') {
+                            $blocked[$season] = true;
+                        }
                     } elseif ($n > 0) {
                         self::count_written($out, $short, $id, 'adopted');
+                        if ($short === 'team_invoices') {
+                            $joined[$season] = true;
+                        }
                     }
                 }
             } catch (Throwable $e) {
+                if ($short === 'team_invoices') {
+                    // Every season whose invoice wasn't joined before the throw.
+                    foreach ($ids as $sid => $s) {
+                        $s = is_string($s) ? $s : '';
+                        if (!isset($joined[$s])) {
+                            $blocked[$s] = true;
+                        }
+                    }
+                }
                 $flags[] = self::flag('failed', $short, '', $failed_ids, count($failed_ids), 'adopt');
                 continue;
             }
@@ -1227,12 +1305,18 @@ class TeamOversight_Email_Change {
             '{masked}' => self::masked($new),
         );
         if ($kind === 'new') {
+            // A billing email kept on purpose still gets the shop's receipts
+            // (never printed here: this address may be a mistyped stranger's).
+            $billing = $user_id ? (string) get_user_meta((int) $user_id, 'billing_email', true) : '';
+            $where = ($billing !== '' && strcasecmp($billing, (string) $new) !== 0)
+                ? 'Fee reminders and team emails will come here. Shop receipts still go to the billing email saved on your account.'
+                : 'Receipts, fee reminders and team emails will come here.';
             $subject = 'Your Renegades account now uses this email';
             $email = TeamOversight_Email::render(array(
                 'program' => 'Your club account',
                 'heading' => 'This is your account email now',
                 'preheader' => 'Use this address to sign in from now on.',
-                'body' => "Hi {first_name},\n\nYour Melbourne University Renegades account now uses this email address. Use it to sign in and to reset your password from now on. Receipts, fee reminders and team emails will come here.\n\nIf you didn't expect this, reply to this email.",
+                'body' => "Hi {first_name},\n\nYour Melbourne University Renegades account now uses this email address. Use it to sign in and to reset your password from now on. " . $where . "\n\nIf you didn't expect this, reply to this email.",
                 'vars' => $vars,
                 'why' => 'You\'re getting this because it\'s about your Renegades account.',
             ));
@@ -1687,7 +1771,9 @@ class TeamOversight_Email_Change {
         if (strlen($email) > self::EMAIL_MAX) {
             return array('That address is too long: an account email can have at most ' . self::EMAIL_MAX . ' characters.', '', null);
         }
-        if (!is_email($email) || sanitize_email($email) !== $email) {
+        // '&' passes is_email() but WordPress's save (wp_filter_kses on
+        // pre_user_email) stores it as '&amp;', which takes no mail.
+        if (!is_email($email) || sanitize_email($email) !== $email || strpos($email, '&') !== false) {
             return array('That isn\'t a valid email address.', '', null);
         }
         $at = strrpos($email, '@');
@@ -1790,7 +1876,7 @@ class TeamOversight_Email_Change {
             // LOWER() on both sides: the seen value was lower-cased by PHP,
             // and a change of letter case only is not the check's business.
             $rows = $wpdb->get_results($wpdb->prepare(
-                "SELECT u.ID, u.user_email, m.meta_value AS seen FROM {$wpdb->users} u JOIN {$wpdb->usermeta} m ON m.user_id = u.ID AND m.meta_key = %s WHERE CAST(LOWER(m.meta_value) AS BINARY) <> CAST(LOWER(u.user_email) AS BINARY) ORDER BY u.ID ASC LIMIT %d",
+                "SELECT u.ID, u.user_email, m.meta_value AS seen FROM {$wpdb->users} u JOIN {$wpdb->usermeta} m ON m.user_id = u.ID AND m.meta_key = %s WHERE u.user_email <> '' AND CAST(LOWER(m.meta_value) AS BINARY) <> CAST(LOWER(u.user_email) AS BINARY) ORDER BY u.ID ASC LIMIT %d",
                 self::SEEN_META, $limit
             ));
         } finally {
@@ -2342,10 +2428,15 @@ class TeamOversight_Email_Change {
 
     /** SEEN_META as the database holds it now ('' when none; never the object cache). */
     private static function stored_seen($user_id) {
+        return self::stored_meta($user_id, self::SEEN_META);
+    }
+
+    /** One user meta value as the database holds it now ('' when none; never the object cache). */
+    private static function stored_meta($user_id, $key) {
         global $wpdb;
         return (string) $wpdb->get_var($wpdb->prepare(
             "SELECT meta_value FROM {$wpdb->usermeta} WHERE user_id = %d AND meta_key = %s ORDER BY umeta_id LIMIT 1",
-            (int) $user_id, self::SEEN_META
+            (int) $user_id, (string) $key
         ));
     }
 
