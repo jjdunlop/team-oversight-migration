@@ -1026,7 +1026,9 @@ class TeamOversight_Program_Booking {
     /**
      * 1.99.7: the logged-out Book page's sign-in box, first on the page: a
      * large Log in to book button and, where the site has a sign-up page,
-     * Create an account. Both bring the person back to this Book page.
+     * Create an account. Both carry this Book page as redirect_to; a site
+     * rule that first asks a member to confirm their profile for the year
+     * (live has one) sends them to the profile form instead.
      */
     private static function signin_box() {
         $back = self::page_url();
@@ -1053,8 +1055,9 @@ class TeamOversight_Program_Booking {
 
     /**
      * 1.99.7: the sign-up page with a way back: Ultimate Member's register
-     * page (its form keeps redirect_to and an approved sign-up lands back
-     * here signed in), else WordPress's only while it lets people register,
+     * page (its form keeps redirect_to and sends an approved sign-up there
+     * signed in, unless a site rule asks the new account to confirm its
+     * profile first), else WordPress's only while it lets people register,
      * else '' (no link).
      */
     public static function register_url($back) {
@@ -1572,6 +1575,7 @@ class TeamOversight_Program_Booking {
         .murvc-book .murvc-book-signin p { margin: 0 0 10px; }
         .murvc-book .murvc-book-signin p:last-child { margin-bottom: 0; }
         .murvc-book .murvc-book-signin-lead { font-size: 1.1em; font-weight: 600; }
+        .murvc-book .murvc-book-signin-new a { color: var(--wp--preset--color--accent-2, #1f4e9c); font-weight: 600; text-decoration: underline; }
         .murvc-book a.button.murvc-book-signin-btn, .murvc-book .murvc-book-login a.button { display: inline-block; background: var(--wp--preset--color--accent-2, #1f4e9c); color: #fff; border: 0; border-radius: 6px; font-weight: 700; text-decoration: none; text-transform: none; letter-spacing: normal; text-align: center; box-shadow: none; }
         .murvc-book a.button.murvc-book-signin-btn { font-size: 1.3em; line-height: 1.3; padding: 0.7em 2.2em; min-width: 14em; }
         .murvc-book .murvc-book-login a.button { font-size: 1.05em; line-height: 1.3; padding: 0.6em 1.6em; }
