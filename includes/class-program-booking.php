@@ -1026,9 +1026,10 @@ class TeamOversight_Program_Booking {
     /**
      * 1.99.7: the logged-out Book page's sign-in box, first on the page: a
      * large Log in to book button and, where the site has a sign-up page,
-     * Create an account. Both carry this Book page as redirect_to; a site
+     * Create an account. Both carry this Book page as redirect_to. A site
      * rule that first asks a member to confirm their profile for the year
-     * (live has one) sends them to the profile form instead.
+     * (live has one) sends them to the profile form first; since 1.99.8
+     * TeamOversight_Way_Back brings them back here after that save.
      */
     private static function signin_box() {
         $back = self::page_url();
@@ -1056,9 +1057,10 @@ class TeamOversight_Program_Booking {
     /**
      * 1.99.7: the sign-up page with a way back: Ultimate Member's register
      * page (its form keeps redirect_to and sends an approved sign-up there
-     * signed in, unless a site rule asks the new account to confirm its
-     * profile first), else WordPress's only while it lets people register,
-     * else '' (no link).
+     * signed in; where a site rule first asks the new account to confirm its
+     * profile, 1.99.8's TeamOversight_Way_Back carries redirect_to through
+     * that step and its login links), else WordPress's only while it lets
+     * people register, else '' (no link).
      */
     public static function register_url($back) {
         if (function_exists('um_get_core_page')) {

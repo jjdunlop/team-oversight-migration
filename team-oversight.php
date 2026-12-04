@@ -2,7 +2,7 @@
 /**
  * Plugin Name: MURVC Club Manager
  * Description: MURVC club management: membership tiers and reporting (Club Membership), VVL trials, selections, assignments, fees and readiness (VVL Oversight), casual program attendance (Club Programs), coach profiles (Coaches), the club's policies and AGM papers (Club documents), and the Keep it up volleyball game with its members' leaderboard.
- * Version: 1.99.7
+ * Version: 1.99.8
  * Author: MURVC
  * Requires at least: 5.0
  * Requires PHP: 7.4
@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('TEAM_OVERSIGHT_VERSION', '1.99.7');
+define('TEAM_OVERSIGHT_VERSION', '1.99.8');
 define('TEAM_OVERSIGHT_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('TEAM_OVERSIGHT_PLUGIN_URL', plugin_dir_url(__FILE__));
 
@@ -340,6 +340,8 @@ function team_oversight_init() {
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-program-sessions.php';
     // 1.86.0: the Book page, the range add, the cart rules, the tier discount, the order-pay rule, the refund helper.
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-program-booking.php';
+    // 1.99.8: the way back through the yearly profile step (the step's redirect, the save, the register page's login links).
+    require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-way-back.php';
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-committee-access.php';
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-coach-portal.php';
     // 1.91.0: club transfer limits (per team and club-wide), the coach portal's check, exceptions, the Configuration box.
@@ -461,6 +463,8 @@ function team_oversight_init() {
     TeamOversight_Program_Sessions::register_hooks();
     // 1.86.0: the Book page, the cart and checkout rules, the order-pay rule, the product page forward and the refund helper; it adds its hooks once, statically.
     TeamOversight_Program_Booking::register_hooks();
+    // 1.99.8: a member sent to confirm their profile for the year comes back to the page they asked for; added once.
+    TeamOversight_Way_Back::register_hooks();
     new TeamOversight_Payments();
     new TeamOversight_Readiness();
     
