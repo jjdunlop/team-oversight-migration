@@ -62,6 +62,9 @@ class TeamOversight_Member_Lookup {
 
     private static $hooks_registered = false;
 
+    /** The last search's accounts found by an earlier email: user id => addresses (2.0.0). */
+    private $previous_matches = array();
+
     /** Added once, from team_oversight_init(): the Club news emails buttons' and Change email's handlers. */
     public static function register_hooks() {
         if (self::$hooks_registered) {
@@ -666,7 +669,8 @@ class TeamOversight_Member_Lookup {
                 accounts, anyone with a login. Emergency contacts, fees, teams and membership
                 history for one person, in one place. Searching a name or number also matches
                 <strong>emergency contacts</strong>, so an unknown number that rings the club can
-                be traced back to whose contact it is.
+                be traced back to whose contact it is. An email also finds an account that used
+                it before it was changed.
             </p>
 
             <?php $this->render_styles(); ?>
@@ -708,9 +712,11 @@ class TeamOversight_Member_Lookup {
     /**
      * Accounts matching a term across the users table and the profile
      * fields worth searching — including emergency contacts, so an unknown
-     * number that rings the club can be traced back to whose contact it is.
-     * Capped at RESULT_LIMIT + 1 so the page can say "narrow this down"
-     * without counting the whole table.
+     * number that rings the club can be traced back to whose contact it is,
+     * and (2.0.0) an email the account had before a change, from
+     * TeamOversight_Email_Change::previous_address_matches() (kept in
+     * $previous_matches for the labels). Capped at RESULT_LIMIT + 1 so the
+     * page can say "narrow this down" without counting the whole table.
      */
     private function search_users($term) {
         global $wpdb;
@@ -731,12 +737,23 @@ class TeamOversight_Member_Lookup {
         $keys = "'" . implode("', '", self::SEARCH_META) . "'";
         $params = array_merge(array($like, $like, $like), $meta_params, array(self::RESULT_LIMIT + 1));
 
+        // 2.0.0: an address the account used before. A change moves the
+        // username (and a display name that was the address) to the new
+        // email, so the email change journal is the only place left that
+        // knows it; the result is labelled "previous email".
+        $this->previous_matches = array();
+        if (class_exists('TeamOversight_Email_Change') && method_exists('TeamOversight_Email_Change', 'previous_address_matches')) {
+            $this->previous_matches = TeamOversight_Email_Change::previous_address_matches($term, self::RESULT_LIMIT + 1);
+        }
+        $previous_ids = array_filter(array_map('intval', array_keys($this->previous_matches)));
+        $previous_clause = $previous_ids ? ' OR u.ID IN (' . implode(',', $previous_ids) . ')' : '';
+
         return $wpdb->get_results($wpdb->prepare("
             SELECT u.ID, u.display_name, u.user_email, u.user_login, u.user_registered
             FROM {$wpdb->users} u
             WHERE u.user_email LIKE %s
                 OR u.display_name LIKE %s
-                OR u.user_login LIKE %s
+                OR u.user_login LIKE %s{$previous_clause}
                 OR EXISTS (
                     SELECT 1 FROM {$wpdb->usermeta} m
                     WHERE m.user_id = u.ID
@@ -877,6 +894,11 @@ class TeamOversight_Member_Lookup {
                             <?php if (!empty($emergency[$row->ID])): ?>
                                 <?php foreach ($emergency[$row->ID] as $match): ?>
                                     <div class="murvc-match">emergency contact: <?php echo esc_html($match); ?></div>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
+                            <?php if (!empty($this->previous_matches[$row->ID])): ?>
+                                <?php foreach ((array) $this->previous_matches[$row->ID] as $match): ?>
+                                    <div class="murvc-match">previous email: <?php echo esc_html($match); ?></div>
                                 <?php endforeach; ?>
                             <?php endif; ?>
                         </td>

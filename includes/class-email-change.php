@@ -68,7 +68,9 @@ if (!defined('ABSPATH')) {
  *                      follows (section 10)
  *     username_note    when keep: long, chars, taken or illegal
  *     username_words   the sentence for the check panel (change) or the
- *                      warning (keep, also in warnings); '' for none
+ *                      warning (keep, also in warnings); '' for none.
+ *                      For an administrator's own account (they stay
+ *                      signed in here) the change sentence says so
  *     coupons          number of coupons limited to the current address
  *     typo             '' or the suggested domain (e.g. 'gmail.com')
  *   and, beside the spec's keys:
@@ -109,6 +111,9 @@ if (!defined('ABSPATH')) {
  *     ('changed', 'kept', 'none', 'failed'), username_note, old_username,
  *     username_only (bool, a row of align_usernames()), sessions
  *     ('kept_here', 'ended', 'none'), created_at.
+ * - previous_address_matches($term, $limit = 26): user id => the earlier
+ *   addresses (journal old_email, summary old_username) containing $term
+ *   that the account no longer has (Member Lookup's search).
  * - check_address($email, $lookup = true): array(refusal or '', typo domain
  *   or '', takes mail true / false / null). $lookup false skips the DNS
  *   lookup (third value null).
@@ -294,7 +299,8 @@ class TeamOversight_Email_Change {
      * and watches set_logged_in_cookie; that branch also puts the new
      * cookies in $_COOKIE (the test unsets them). Used once: the next
      * follow-through takes it and sets it back to false before anything
-     * else, and flush_cache() clears it too.
+     * else, and flush_cache() clears it too. preview() reads it without
+     * using it up (its username line for an administrator's own account).
      */
     public static $test_sign_in_here = false;
 
@@ -1461,7 +1467,33 @@ class TeamOversight_Email_Change {
         } catch (Throwable $e) {
             // The rename stands; the caches expire on their own.
         }
+        // After the caches, so WooCommerce reads the new username.
+        try {
+            self::refresh_wc_customer($user_id);
+        } catch (Throwable $e) {
+            // WooCommerce refreshes it itself on the member's next sign-in.
+        }
         return $out;
+    }
+
+    /**
+     * WooCommerce Analytics keeps a copy of each customer's username in
+     * {prefix}wc_customer_lookup. WooCommerce refreshes it on profile_update
+     * at priority 10, before the rename (priority 20), and the rename fires
+     * no profile_update, so the copy would keep the old username (usually
+     * the old address) until the member next signed in. Only an existing row
+     * is refreshed (WooCommerce's own update_registered_customer(), as the
+     * account merge calls it); an account with none gets none here. The
+     * caller has errors suppressed (the row carries an address).
+     */
+    private static function refresh_wc_customer($user_id) {
+        $store = '\Automattic\WooCommerce\Admin\API\Reports\Customers\DataStore';
+        if (!class_exists($store) || !method_exists($store, 'update_registered_customer') || !method_exists($store, 'get_customer_id_by_user_id')) {
+            return;
+        }
+        if ((int) call_user_func(array($store, 'get_customer_id_by_user_id'), (int) $user_id) > 0) {
+            call_user_func(array($store, 'update_registered_customer'), (int) $user_id);
+        }
     }
 
     /**
@@ -1563,9 +1595,10 @@ class TeamOversight_Email_Change {
      * this request can sign it in again: not WP-CLI, not cron, headers not
      * sent. $test_here (the tests' seam, $test_sign_in_here) lets the
      * WP-CLI and headers rules pass; the account must still be the current
-     * user and it is never cron.
+     * user and it is never cron. $check_headers false leaves the headers
+     * rule out: preview() asks a request before the save's.
      */
-    private static function signed_in_here($user_id, $test_here = false) {
+    private static function signed_in_here($user_id, $test_here = false, $check_headers = true) {
         $user_id = (int) $user_id;
         if ($user_id <= 0 || get_current_user_id() !== $user_id) {
             return false;
@@ -1579,7 +1612,7 @@ class TeamOversight_Email_Change {
         if (defined('WP_CLI') && WP_CLI) {
             return false;
         }
-        return !headers_sent();
+        return !$check_headers || !headers_sent();
     }
 
     /**
@@ -1787,8 +1820,16 @@ class TeamOversight_Email_Change {
         $user = get_userdata((int) $user_id);
         $name = $user ? (string) $user->display_name : '';
         $ts = $ts ? (int) $ts : time();
+        // An account with no names greets by its display name, which the
+        // rename may have made the NEW address (section 10.2): the old
+        // address must never see it in full, so an address is no greeting.
+        $greet = trim((string) TeamOversight_Email::first_name((int) $user_id, $name));
+        if (strpos($greet, '@') !== false || is_email($greet)) {
+            $greet = '';
+        }
+        $hi = $greet !== '' ? 'Hi {first_name},' : 'Hi,';
         $vars = array(
-            '{first_name}' => TeamOversight_Email::first_name((int) $user_id, $name),
+            '{first_name}' => $greet,
             '{date}' => function_exists('wp_date') ? wp_date('j M Y', $ts) : date_i18n('j M Y', $ts),
             '{masked}' => self::masked($new),
         );
@@ -1808,7 +1849,7 @@ class TeamOversight_Email_Change {
                 'program' => 'Your club account',
                 'heading' => 'This is your account email now',
                 'preheader' => 'Use this address to sign in from now on.',
-                'body' => "Hi {first_name},\n\nYour Melbourne University Renegades account now uses this email address. Sign in with this email address and use it to reset your password from now on." . $signed_out . ' ' . $where . "\n\nIf you didn't expect this, reply to this email.",
+                'body' => $hi . "\n\nYour Melbourne University Renegades account now uses this email address. Sign in with this email address and use it to reset your password from now on." . $signed_out . ' ' . $where . "\n\nIf you didn't expect this, reply to this email.",
                 'vars' => $vars,
                 'why' => 'You\'re getting this because it\'s about your Renegades account.',
             ));
@@ -1821,7 +1862,7 @@ class TeamOversight_Email_Change {
             'preheader' => 'Club emails now go to a different address.',
             // True whether or not the username changed: the club's login
             // form looks an address up by email only (section 10.6).
-            'body' => "Hi {first_name},\n\nThe email address on your Melbourne University Renegades account was changed on {date}. Club emails now go to {masked}. To sign in, use your new email address.\n\nIf you made this change, there's nothing more to do. If you didn't, reply to this email and we'll put it right.",
+            'body' => $hi . "\n\nThe email address on your Melbourne University Renegades account was changed on {date}. Club emails now go to {masked}. To sign in, use your new email address.\n\nIf you made this change, there's nothing more to do. If you didn't, reply to this email and we'll put it right.",
             'vars' => $vars,
             'why' => 'You\'re getting this because it\'s about your Renegades account.',
         ));
@@ -2017,7 +2058,12 @@ class TeamOversight_Email_Change {
                 list($action, $note) = self::username_plan($user_id, $login, $new);
                 if ($action === 'change') {
                     $out['username'] = 'change';
-                    $out['username_words'] = 'Username: changes to the new email too. They\'ll be signed out on every device and sign in again with the new email.';
+                    // An administrator changing their own email stays signed
+                    // in here (kept_here), decided as the save will (headers
+                    // aside: the panel is drawn on the next page).
+                    $out['username_words'] = self::signed_in_here($user_id, (bool) self::$test_sign_in_here, false)
+                        ? 'Username: changes to the new email too. You\'ll stay signed in here and be signed out on your other devices.'
+                        : 'Username: changes to the new email too. They\'ll be signed out on every device and sign in again with the new email.';
                 } elseif ($action === 'keep') {
                     $kept = self::USERNAME_KEPT_WORDS;
                     $out['username'] = 'keep';
@@ -2140,6 +2186,61 @@ class TeamOversight_Email_Change {
             $user_id, $limit
         ), ARRAY_A);
         return array_map(array(__CLASS__, 'format_row'), (array) $rows);
+    }
+
+    /**
+     * Accounts that used an address containing $term before (Member Lookup's
+     * search): the journal's old_email, and its summary's old_username (an
+     * email-shaped username that followed). Returns user id => the matching
+     * earlier addresses (newest first, each once, never the account's email
+     * now), for at most $limit accounts. After a change the old address is
+     * gone from the account (the username follows it), and the old-address
+     * notice asks the owner to reply from it, so this is how the account is
+     * found again. The term may be an address: run with errors suppressed.
+     */
+    public static function previous_address_matches($term, $limit = 26) {
+        global $wpdb;
+        $term = is_string($term) ? trim($term) : '';
+        $limit = max(1, min(200, (int) $limit));
+        if ($term === '' || !self::table_ready()) {
+            return array();
+        }
+        $like = '%' . $wpdb->esc_like($term) . '%';
+        $out = array();
+        $suppress = $wpdb->suppress_errors(true);
+        try {
+            $rows = $wpdb->get_results($wpdb->prepare(
+                'SELECT j.user_id, j.old_email, j.summary, u.user_email FROM ' . self::table() . " j JOIN {$wpdb->users} u ON u.ID = j.user_id"
+                . ' WHERE j.old_email LIKE %s OR j.summary LIKE %s ORDER BY j.id DESC LIMIT 500',
+                $like, '%"old_username":"%' . $wpdb->esc_like($term) . '%'
+            ));
+        } finally {
+            $wpdb->suppress_errors($suppress);
+        }
+        foreach ((array) $rows as $row) {
+            $uid = (int) $row->user_id;
+            if (!isset($out[$uid]) && count($out) >= $limit) {
+                continue;
+            }
+            $summary = json_decode((string) $row->summary, true);
+            $found = array((string) $row->old_email);
+            if (is_array($summary) && isset($summary['old_username']) && is_string($summary['old_username'])) {
+                $found[] = $summary['old_username'];
+            }
+            foreach ($found as $address) {
+                if ($address === '' || stripos($address, $term) === false || strcasecmp($address, (string) $row->user_email) === 0) {
+                    continue;
+                }
+                $known = isset($out[$uid]) ? $out[$uid] : array();
+                foreach ($known as $k) {
+                    if (strcasecmp($k, $address) === 0) {
+                        continue 2;
+                    }
+                }
+                $out[$uid][] = $address;
+            }
+        }
+        return $out;
     }
 
     private static function journal_row($id) {
