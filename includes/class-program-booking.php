@@ -57,6 +57,8 @@ class TeamOversight_Program_Booking {
     const STARTED_WORDS = 'Today, already started';
     /** 1.86.1: the Add form's required tick (these sessions are for the account holder). */
     const HOLDER_FIELD = 'murvc_book_for';
+    /** 1.99.6: the club's member profile page (the page the trial form's Edit Profile button opens). */
+    const PROFILE_PAGE_PATH = 'um-member-profile-custom';
     /** 1.86.1: the murvc_booking data version of a line booked for the account holder (1.86.0's lines are 1). */
     const BOOKING_V = 2;
     /** Design 4.7.2: after the fee payment rule at 20. */
@@ -386,12 +388,29 @@ class TeamOversight_Program_Booking {
     }
 
     /**
-     * 1.86.1: where a member changes the name on their account: Ultimate
-     * Member's Account page only when members can edit their first and last
-     * name there (um_names_editable()), else WooCommerce's Account details,
-     * which always has both name fields ('' when neither is there).
+     * Where a member changes the name on their account. 1.99.6 (club request,
+     * 4 Dec 2026): the club's profile page in edit mode (PROFILE_PAGE_PATH,
+     * published), else Ultimate Member's own profile of the member in edit
+     * mode. Only without either, 1.86.1's rule: Ultimate Member's Account page
+     * when members can edit their first and last name there
+     * (um_names_editable()), else WooCommerce's Account details, which always
+     * has both name fields ('' when none of these is there).
      */
     public static function account_details_url() {
+        $page = get_page_by_path(self::PROFILE_PAGE_PATH, OBJECT, 'page');
+        if ($page instanceof WP_Post && $page->post_status === 'publish') {
+            $url = get_permalink($page);
+            if (is_string($url) && $url !== '') {
+                return add_query_arg(array('profiletab' => 'main', 'um_action' => 'edit'), $url);
+            }
+        }
+        $user_id = get_current_user_id();
+        if ($user_id > 0 && function_exists('um_user_profile_url')) {
+            $url = um_user_profile_url($user_id);
+            if (is_string($url) && $url !== '') {
+                return add_query_arg('um_action', 'edit', $url);
+            }
+        }
         if (function_exists('um_get_core_page') && self::um_names_editable()) {
             $url = um_get_core_page('account');
             if (is_string($url) && $url !== '') {
