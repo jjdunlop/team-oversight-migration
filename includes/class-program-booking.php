@@ -987,6 +987,10 @@ class TeamOversight_Program_Booking {
         // 1.99.4 (club report 2 Dec 2026): no heading of its own. The Book page's title is the heading,
         // so the shortcode's "Book NAME Sundays" read as a second title; the price line names the day.
         $out = self::styles() . '<div class="murvc-book" data-program="' . esc_attr($key) . '">';
+        if ($selling && !is_user_logged_in()) {
+            // 1.99.7 (club request, 4 Dec 2026): the way in comes first and stands out, not under the list.
+            $out .= self::signin_box();
+        }
         $price = self::common_cents($rows, $setup);
         if ($price > 0) {
             $out .= '<p class="murvc-book-price">' . esc_html(self::short_money($price) . ' a ' . $unit[0] . (empty($tiers) ? '.' : ', less when you book more.')) . '</p>';
@@ -1012,13 +1016,55 @@ class TeamOversight_Program_Booking {
         }
         if (!is_user_logged_in()) {
             $out .= self::render_public_list($rows, $groups, $unit);
-            $out .= '<p class="murvc-book-login"><a class="button" href="' . esc_url(wp_login_url(self::page_url())) . '">Log in to book</a>';
-            if (get_option('users_can_register')) {
-                $out .= ' <a class="button murvc-book-secondary" href="' . esc_url(wp_registration_url()) . '">Create an account</a>';
-            }
-            return $out . '</p></div>';
+            // A second way in for someone who read down the list (the box at the top is the main one).
+            $out .= '<p class="murvc-book-login"><a class="button" href="' . esc_url(self::login_url(self::page_url())) . '">Log in to book</a></p>';
+            return $out . '</div>';
         }
         return $out . self::render_member($key, $setup, $rows, $groups, $unit) . '</div>';
+    }
+
+    /**
+     * 1.99.7: the logged-out Book page's sign-in box, first on the page: a
+     * large Log in to book button and, where the site has a sign-up page,
+     * Create an account. Both bring the person back to this Book page.
+     */
+    private static function signin_box() {
+        $back = self::page_url();
+        $out = '<div class="murvc-book-signin">'
+            . '<p class="murvc-book-signin-lead">' . esc_html('Bookings are made with your club account.') . '</p>'
+            . '<p class="murvc-book-signin-go"><a class="button murvc-book-signin-btn" href="' . esc_url(self::login_url($back)) . '">Log in to book</a></p>';
+        $register = self::register_url($back);
+        if ($register !== '') {
+            $out .= '<p class="murvc-book-signin-new">' . esc_html('New to the club?') . ' <a href="' . esc_url($register) . '">Create an account</a></p>';
+        }
+        return $out . '</div>';
+    }
+
+    /**
+     * 1.99.7: the site's login page with a way back (Ultimate Member's, as
+     * every other Club Manager page uses, else WordPress's).
+     */
+    public static function login_url($back) {
+        if (class_exists('TeamOversight_Club_Documents_Route')) {
+            return TeamOversight_Club_Documents_Route::login_url($back);
+        }
+        return wp_login_url($back);
+    }
+
+    /**
+     * 1.99.7: the sign-up page with a way back: Ultimate Member's register
+     * page (its form keeps redirect_to and an approved sign-up lands back
+     * here signed in), else WordPress's only while it lets people register,
+     * else '' (no link).
+     */
+    public static function register_url($back) {
+        if (function_exists('um_get_core_page')) {
+            $page = um_get_core_page('register');
+            if (is_string($page) && $page !== '') {
+                return add_query_arg('redirect_to', rawurlencode($back), $page);
+            }
+        }
+        return get_option('users_can_register') ? wp_registration_url() : '';
     }
 
     /** The chosen time group from the GET (whitelisted), else the first. */
@@ -1522,6 +1568,12 @@ class TeamOversight_Program_Booking {
         .murvc-book .murvc-book-summary p { margin: 0 0 6px; }
         .murvc-book .murvc-book-summary p:empty { margin: 0; }
         .murvc-book [hidden] { display: none !important; }
+        .murvc-book .murvc-book-signin { border: 2px solid var(--mb-line); border-radius: 8px; background: var(--mb-tint); padding: 18px 20px; margin: 0 0 20px; text-align: center; }
+        .murvc-book .murvc-book-signin p { margin: 0 0 10px; }
+        .murvc-book .murvc-book-signin p:last-child { margin-bottom: 0; }
+        .murvc-book .murvc-book-signin-lead { font-size: 1.1em; font-weight: 600; }
+        .murvc-book a.button.murvc-book-signin-btn { display: inline-block; font-size: 1.3em; font-weight: 700; line-height: 1.3; padding: 0.7em 2.2em; min-width: 14em; text-align: center; }
+        @media (max-width: 480px) { .murvc-book a.button.murvc-book-signin-btn { display: block; min-width: 0; padding: 0.7em 1em; } }
         .murvc-book-box { border: 1px solid #dcdcde; border-radius: 6px; padding: 12px 16px; margin: 0 0 18px; }
         .murvc-book-box h3 { margin-top: 0; }
         .murvc-book-box ul { list-style: none; margin: 0 0 8px; padding: 0; }
