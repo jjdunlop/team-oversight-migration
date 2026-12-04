@@ -1572,7 +1572,11 @@ class TeamOversight_Program_Booking {
         .murvc-book .murvc-book-signin p { margin: 0 0 10px; }
         .murvc-book .murvc-book-signin p:last-child { margin-bottom: 0; }
         .murvc-book .murvc-book-signin-lead { font-size: 1.1em; font-weight: 600; }
-        .murvc-book a.button.murvc-book-signin-btn { display: inline-block; font-size: 1.3em; font-weight: 700; line-height: 1.3; padding: 0.7em 2.2em; min-width: 14em; text-align: center; }
+        .murvc-book a.button.murvc-book-signin-btn, .murvc-book .murvc-book-login a.button { display: inline-block; background: var(--wp--preset--color--accent-2, #1f4e9c); color: #fff; border: 0; border-radius: 6px; font-weight: 700; text-decoration: none; text-transform: none; letter-spacing: normal; text-align: center; box-shadow: none; }
+        .murvc-book a.button.murvc-book-signin-btn { font-size: 1.3em; line-height: 1.3; padding: 0.7em 2.2em; min-width: 14em; }
+        .murvc-book .murvc-book-login a.button { font-size: 1.05em; line-height: 1.3; padding: 0.6em 1.6em; }
+        .murvc-book a.button.murvc-book-signin-btn:hover, .murvc-book a.button.murvc-book-signin-btn:focus, .murvc-book .murvc-book-login a.button:hover, .murvc-book .murvc-book-login a.button:focus { background: var(--wp--preset--color--accent-3, #0f2a52); color: #fff; }
+        .murvc-book a.button.murvc-book-signin-btn:focus-visible, .murvc-book .murvc-book-login a.button:focus-visible { outline: 3px solid var(--wp--preset--color--accent-1, #c8102e); outline-offset: 3px; }
         @media (max-width: 480px) { .murvc-book a.button.murvc-book-signin-btn { display: block; min-width: 0; padding: 0.7em 1em; } }
         .murvc-book-box { border: 1px solid #dcdcde; border-radius: 6px; padding: 12px 16px; margin: 0 0 18px; }
         .murvc-book-box h3 { margin-top: 0; }
