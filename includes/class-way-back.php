@@ -24,6 +24,9 @@ if (!defined('ABSPATH')) {
  *    Its profile form posts to its own address, so the query string is still
  *    there on the save. keep_target() stops a filter on Ultimate Member's
  *    cancel address (the save's redirect goes through it) changing the target.
+ *    carry_step() ('um_edit_profile_url'): a member who presses Cancel lands
+ *    on the profile page with both still in the address, and the profile
+ *    menu's Edit Profile link keeps them, so that save comes back too.
  * C. register_script() (wp_footer): on Ultimate Member's register page with a
  *    redirect_to, a click on a link to the login page that has none adds it,
  *    the page's own link and links other scripts add later alike.
@@ -57,6 +60,7 @@ class TeamOversight_Way_Back {
         add_filter('wp_redirect', array(__CLASS__, 'filter_redirect'), 10, 2);
         add_filter('um_update_profile_redirect_after', array(__CLASS__, 'after_profile_save'), 10, 3);
         add_filter('um_edit_profile_cancel_uri', array(__CLASS__, 'keep_target'), PHP_INT_MAX);
+        add_filter('um_edit_profile_url', array(__CLASS__, 'carry_step'), 10, 2);
         add_action('template_redirect', array(__CLASS__, 'note_register_page'), 1);
         add_action('wp_footer', array(__CLASS__, 'print_register_script'), 20);
     }
@@ -205,6 +209,49 @@ class TeamOversight_Way_Back {
         $target = self::$target;
         self::$target = '';
         return $target;
+    }
+
+    /**
+     * 'um_edit_profile_url': the member's own edit link, drawn on a page
+     * whose address carries the step (after Cancel, say), keeps it.
+     */
+    public static function carry_step($url, $user_id = 0) {
+        $user_id = (int) $user_id;
+        if ($user_id > 0 && $user_id !== get_current_user_id()) {
+            return $url;
+        }
+        return self::edit_url_with_step($url, $_GET);
+    }
+
+    /**
+     * $url with update_required=1 and the redirect_to of $get added when $get
+     * carries update_required=1 and a usable redirect_to, and $url is the
+     * profile page on this site with no redirect_to yet; else $url unchanged.
+     */
+    public static function edit_url_with_step($url, array $get) {
+        if (!is_string($url) || self::get_value($get, self::STEP_FLAG) !== '1') {
+            return $url;
+        }
+        $target = self::usable_target(self::get_value($get, 'redirect_to'));
+        if ($target === '') {
+            return $url;
+        }
+        $clean = str_replace(array('&amp;', '&#038;'), '&', trim($url));
+        $parts = wp_parse_url($clean);
+        if (!is_array($parts) || !isset($parts['path']) || !self::is_profile_path($parts['path'], false)) {
+            return $url;
+        }
+        if (isset($parts['host']) && !self::same_host($parts['host'])) {
+            return $url;
+        }
+        $query = array();
+        if (isset($parts['query'])) {
+            parse_str($parts['query'], $query);
+        }
+        if (array_key_exists('redirect_to', $query)) {
+            return $url;
+        }
+        return add_query_arg('redirect_to', rawurlencode($target), add_query_arg(self::STEP_FLAG, '1', $clean));
     }
 
     // ------------------------------------------------------------------
