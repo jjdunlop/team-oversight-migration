@@ -956,7 +956,7 @@ class TeamOversight_Coaches_Public {
      * 700px, the buttons from 700px (an unpressed button's border is
      * #6b7890, 3:1). A tile's intro shows from 600px: on a tile with Read
      * more two lines, or as many as --cw-lines says (the script sets it to
-     * fill the room a tile has, 2.0.4), and not on phones. The sheet (dialog.murvc-cw-sheet,
+     * fill the room a tile has, 2.0.4; printing keeps two), and not on phones. The sheet (dialog.murvc-cw-sheet,
      * made by the script) fills a phone screen under 760px; under 360px its
      * Previous and Next buttons say only that. Without the script
      * (.murvc-cw-js not set) Read more opens the tile full width in place,
@@ -1082,6 +1082,7 @@ class TeamOversight_Coaches_Public {
         .murvc-coaches--grid .murvc-cw-intro{margin:8px 0 0;font-size:14px;line-height:1.45;color:var(--cc-muted)}
         @media (max-width:599px){.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{display:none}}
         @media (min-width:600px){.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:var(--cw-lines,2);line-clamp:var(--cw-lines,2);overflow:hidden}}
+        @media print{.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{-webkit-line-clamp:2;line-clamp:2}}
         .murvc-coaches--grid .murvc-cw-open,.murvc-coaches--grid .murvc-cw-more>summary{display:inline-flex;align-items:center;gap:6px;align-self:flex-start;min-height:32px;margin:auto 0 0;padding:10px 0 0;border:0;background:none;color:var(--cc-blue);font-size:14px;font-weight:600;line-height:1.3}
         .murvc-coaches--grid .murvc-cw-open[hidden]{display:none}
         .murvc-coaches--grid .murvc-cw-open:hover,.murvc-coaches--grid .murvc-cw-open:focus,.murvc-coaches--grid .murvc-cw-open:active{background:none;color:var(--cc-navy);outline:none}
@@ -1215,10 +1216,12 @@ class TeamOversight_Coaches_Public {
      *  - More intro where a tile has room (2.0.4): the tiles in a row are as
      *    tall as the tallest, so a tile with no chips or Also: line has a gap
      *    above Read more. From 600px, once a frame at most (on load, when the
-     *    fonts are ready, on resize and after a filter), every tile with Read
-     *    more goes back to two lines, then gets --cw-lines (2 plus the whole
-     *    lines its gap holds) on its intro, so the row never grows and the
-     *    last line keeps its ellipsis. The sheet's copy of the intro drops it.
+     *    fonts are ready, on resize, after a filter and when the sheet
+     *    closes), every tile with Read more goes back to two lines, then a
+     *    cut intro gets --cw-lines (2 plus the whole lines its gap holds,
+     *    measured against half the cut intro's own height), so the row never
+     *    grows and the last line keeps its ellipsis. The sheet's copy of the
+     *    intro drops it; printing keeps two lines.
      *  - A #coach-<id> address, on load and on hashchange, opens that coach
      *    (back on All first if a filter hid it); without the sheet it opens
      *    the details in place and scrolls to the tile. A coach with no Read
@@ -1287,8 +1290,8 @@ class TeamOversight_Coaches_Public {
 
             // More of the intro where a tile has room (2.0.4): the tiles in a row are as tall as the tallest, so a tile with
             // no chips or Also: line has a gap above Read more. From 600px every tile with Read more goes back to two lines
-            // (the CSS default), then each gets the whole lines its gap holds, so the row never grows; the last line keeps its
-            // ellipsis. Below 600px the intro is left for the sheet, and without the sheet nothing changes.
+            // (the CSS default), then each cut intro gets the whole lines its gap holds, so the row never grows; the last line
+            // keeps its ellipsis. Below 600px the intro is left for the sheet, and printing keeps two lines (the CSS).
             var WIDE = window.matchMedia ? window.matchMedia("(min-width: 600px)") : null, fitting = 0;
             function fit(w) {
                 var found = [];
@@ -1299,12 +1302,13 @@ class TeamOversight_Coaches_Public {
                     if (WIDE && WIDE.matches && !li.hidden && !b.hidden) { found.push({ p: p, b: b }); }
                 });
                 found.forEach(function (x) {
-                    var lh = parseFloat(window.getComputedStyle(x.p).lineHeight), room = x.b.getBoundingClientRect().top - x.p.getBoundingClientRect().bottom;
-                    x.more = lh > 0 && room > 0 ? Math.floor(room / lh + 0.02) : 0;
+                    // Only a cut intro needs more, and a cut intro is two lines tall, so half its height is the real line box.
+                    var r = x.p.getBoundingClientRect(), line = x.p.scrollHeight > x.p.clientHeight + 1 ? r.height / 2 : 0, room = x.b.getBoundingClientRect().top - r.bottom;
+                    x.more = line > 0 && room > 0 ? Math.floor((room + 0.01) / line) : 0;
                 });
                 found.forEach(function (x) { if (x.more > 0) { x.p.style.setProperty("--cw-lines", String(2 + x.more)); } });
             }
-            // Once a frame at most: on resize, when the fonts and the page have loaded, and after a filter.
+            // Once a frame at most: on resize, when the fonts and the page have loaded, after a filter and when the sheet closes.
             function refit() {
                 if (fitting) { return; }
                 var run = function () { fitting = 0; walls.forEach(function (w) { w.fit(); }); };
@@ -1529,6 +1533,7 @@ class TeamOversight_Coaches_Public {
                 dlg.addEventListener("close", function () {
                     var li = w.current;
                     lock(false);
+                    refit();
                     lineUp(li);
                     if (w.quiet) { w.quiet = false; w.pushed = false; return; }
                     if (w.pushed) {
