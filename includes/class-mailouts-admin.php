@@ -926,7 +926,7 @@ class TeamOversight_Mailouts_Admin {
         return '<p class="mo-include">' . self::checkbox('audience[' . $group . '][on]', '1', 'Include', $on) . '</p>';
     }
 
-    /** The five group fieldsets (Include tick and options each). */
+    /** The six group fieldsets (Include tick and options each; 2.0.2's Happy to help at the club has no options). */
     private static function render_groups(array $a) {
         // Members
         $m = $a['members'];
@@ -1038,6 +1038,13 @@ class TeamOversight_Mailouts_Admin {
             echo '</p><p class="description">On a team: members of an active team who haven\'t left it. Free agents: people looking for a team who haven\'t withdrawn.</p>';
             echo '</div></fieldset>';
         }
+
+        // Happy to help at the club (2.0.2)
+        $v = $a['volunteers'];
+        echo '<fieldset class="mo-group"><legend>Happy to help at the club</legend>' . self::include_tick('volunteers', $v['on'])
+            . '<p class="description">People who ticked that they\'d be happy to help on the sign-up or profile form. When only a parent or guardian offered, the account isn\'t included, because its email may be the child\'s: find those on '
+            . (class_exists('TeamOversight_Volunteers_Admin') ? '<a href="' . esc_url(TeamOversight_Volunteers_Admin::page_url()) . '">Happy to help</a>' : 'Happy to help')
+            . '.</p></fieldset>';
     }
 
     /** Section 3: the email's fields, the check_text() warnings, the picture picker, Reply-To and Save draft. */

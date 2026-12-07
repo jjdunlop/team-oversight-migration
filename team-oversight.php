@@ -2,7 +2,7 @@
 /**
  * Plugin Name: MURVC Club Manager
  * Description: MURVC club management: membership tiers and reporting (Club Membership), VVL trials, selections, assignments, fees and readiness (VVL Oversight), casual program attendance (Club Programs), coach profiles (Coaches), the club's policies and AGM papers (Club documents), and the Keep it up volleyball game with its members' leaderboard.
- * Version: 2.0.1
+ * Version: 2.0.2
  * Author: MURVC
  * Requires at least: 5.0
  * Requires PHP: 7.4
@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('TEAM_OVERSIGHT_VERSION', '2.0.1');
+define('TEAM_OVERSIGHT_VERSION', '2.0.2');
 define('TEAM_OVERSIGHT_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('TEAM_OVERSIGHT_PLUGIN_URL', plugin_dir_url(__FILE__));
 
@@ -390,6 +390,10 @@ function team_oversight_init() {
     // screens (Club Membership → Mailouts).
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-mailouts.php';
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-mailouts-admin.php';
+    // 2.0.2: Happy to help (the Helping at the club answers on the sign-up and profile forms, their date stamp,
+    // and Club Membership → Happy to help with its CSV).
+    require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-volunteers.php';
+    require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-volunteers-admin.php';
     // 1.98.0: Keep it up, the volleyball game and its members' leaderboard (the scores, runs and REST
     // routes; the shortcode and the footer link; Club Membership → Keep it up).
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-keep-it-up.php';
@@ -457,6 +461,9 @@ function team_oversight_init() {
     // the Mailouts screen and its admin-post handlers; Member Lookup's Club news emails buttons. Each added once.
     TeamOversight_Mailouts::register_hooks();
     TeamOversight_Mailouts_Admin::register_hooks();
+    // 2.0.2: Happy to help: the stamp and clean-up on Ultimate Member's sign-up and profile saves; the screen and its CSV. Each added once.
+    TeamOversight_Volunteers::register_hooks();
+    TeamOversight_Volunteers_Admin::register_hooks();
     TeamOversight_Member_Lookup::register_hooks();
     // 1.98.0: Keep it up: the REST routes and the deleted-account cleanup; the shortcode and the footer
     // link; the Keep it up screen and its admin-post handler. Each added once.

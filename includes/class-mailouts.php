@@ -95,8 +95,8 @@ class TeamOversight_Mailouts {
     /** The picture's width in the email (the layout's content width). */
     const IMAGE_WIDTH = 536;
 
-    /** The groups, in the fixed order the why line and the counts use. */
-    const GROUPS = array('members', 'teams', 'trials', 'programs', 'league');
+    /** The groups, in the fixed order the why line and the counts use (2.0.2: volunteers, Happy to help at the club, last). */
+    const GROUPS = array('members', 'teams', 'trials', 'programs', 'league', 'volunteers');
     const KINDS = array('notice', 'news');
     const STATES = array('draft', 'sending', 'paused', 'done', 'cancelled');
     const OPTOUT_VIA = array('link', 'one_click', 'admin');
@@ -496,6 +496,7 @@ class TeamOversight_Mailouts {
             'trials' => 'Trial applicants',
             'programs' => 'Club Programs',
             'league' => 'Reds Social League',
+            'volunteers' => 'Happy to help at the club',
         );
     }
 
@@ -650,6 +651,7 @@ class TeamOversight_Mailouts {
      *  trials:   on, season, statuses (applied, placed, unpaid, turned_down)
      *  programs: on, all (bool; 'scope' any|some), programs (keys), year
      *  league:   on, seasons (league season keys), who (team, free_agents)
+     *  volunteers: on (2.0.2; a stored audience without it reads as off)
      */
     public static function normalise_audience($posted) {
         if (is_string($posted)) {
@@ -749,6 +751,9 @@ class TeamOversight_Mailouts {
             'seasons' => array_keys($lseasons),
             'who' => $l === null ? array('team') : self::pick($l, 'who', array_keys(self::league_who_choices())),
         );
+
+        $v = $group('volunteers');
+        $out['volunteers'] = array('on' => self::flag($v, 'on') || self::flag($v, 'include'));
         return $out;
     }
 
@@ -938,6 +943,9 @@ class TeamOversight_Mailouts {
                 $s[] = self::league_label($season);
             }
             $parts[] = 'Reds Social League ' . self::and_list($s) . ': ' . self::and_list($w);
+        }
+        if ($a['volunteers']['on']) {
+            $parts[] = 'People who offered to help at the club themselves';
         }
         return implode('; ', $parts);
     }
@@ -1185,6 +1193,15 @@ class TeamOversight_Mailouts {
                     $rows[] = array(intval($id), '', '');
                 }
             }
+        } elseif ($group === 'volunteers') {
+            // 2.0.2: the accounts where the member themselves offered to help (Happy to help). An offer made only
+            // for a parent or guardian is left out: the account's email may be the child's.
+            if (!class_exists('TeamOversight_Volunteers')) {
+                return array('rows' => array(), 'undated' => 0);
+            }
+            foreach (TeamOversight_Volunteers::self_offered_ids() as $id) {
+                $rows[] = array(intval($id), '', '');
+            }
         }
         return array('rows' => $rows, 'undated' => $undated);
     }
@@ -1293,6 +1310,8 @@ class TeamOversight_Mailouts {
                 return $start . 'you took part in ' . $name . ' in ' . $a['programs']['year'] . '.';
             case 'league':
                 return $start . 'you play in the Reds Social League.';
+            case 'volunteers':
+                return $start . 'you said you\'d be happy to help at the club.';
         }
         return '';
     }

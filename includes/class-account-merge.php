@@ -330,6 +330,9 @@ class TeamOversight_Account_Merge {
             'Billing address' => array('billing_first_name', 'billing_last_name', 'billing_company', 'billing_address_1', 'billing_address_2', 'billing_city', 'billing_state', 'billing_postcode', 'billing_country', 'billing_phone'),
             'Shipping address' => array('shipping_first_name', 'shipping_last_name', 'shipping_company', 'shipping_address_1', 'shipping_address_2', 'shipping_city', 'shipping_state', 'shipping_postcode', 'shipping_country', 'shipping_phone'),
             'Playing top' => array('playing_top', 'playing_top_number', 'playing_top_size'),
+            // 2.0.2: Happy to help (TeamOversight_Volunteers::ALL_KEYS): the answers and their date, copied whole.
+            'Helping at the club' => array('volunteer_interest', 'volunteer_phone', 'volunteer_parent_name', 'volunteer_parent_email',
+                'volunteer_parent_phone', 'volunteer_skills', 'volunteer_skills_other', 'volunteer_roles', 'volunteer_roles_other', 'volunteer_updated'),
         );
     }
 
