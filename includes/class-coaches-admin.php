@@ -1523,7 +1523,8 @@ class TeamOversight_Coaches_Admin {
         echo '<p class="mc-muted" id="mc-preview-strip-note">' . self::h($cards['strip'] !== '' ? 'As on the ' . $cards['label'] . ' strip.' : $none) . '</p>';
         echo '<div class="murvc-coaches murvc-coaches--strip" id="mc-preview-strip-box"' . ($cards['strip'] === '' ? ' hidden' : '') . '><div class="murvc-coach-strip"><ul class="murvc-coach-list" id="mc-preview-strip">' . $cards['strip'] . '</ul></div></div>';
         echo '<h3 class="mc-preview-label">On Our coaches</h3>';
-        echo '<div class="murvc-coaches murvc-coaches--grid"><div class="murvc-coach-grid" id="mc-preview-grid">' . $cards['grid'] . '</div></div>';
+        // 2.0.3: the grid tile in the wall's own list, three across as on a page with a sidebar, never the wide wall.
+        echo '<div class="murvc-coaches murvc-coaches--grid" style="--cw-cols:3"><ul class="murvc-cw-grid" role="list" id="mc-preview-grid">' . $cards['grid'] . '</ul></div>';
         echo '</div>';
     }
 
@@ -2170,13 +2171,13 @@ class TeamOversight_Coaches_Admin {
                     // The plugin's own escaped card HTML, parsed and adopted node by node. A Read more the editor
                     // opened stays open (only its open property is set), so the bio can be watched as it is typed.
                     var put = function (target, html) {
-                        var before = target.querySelector('details.murvc-coach-more'), keepOpen = !!(before && before.open);
+                        var before = target.querySelector('details.murvc-cw-more'), keepOpen = !!(before && before.open);
                         var doc = new DOMParser().parseFromString('<!DOCTYPE html><html><head></head><body>' + String(html) + '</body></html>', 'text/html');
                         var scripts = doc.body.querySelectorAll('script');
                         for (var i = 0; i < scripts.length; i++) { scripts[i].parentNode.removeChild(scripts[i]); }
                         while (target.firstChild) { target.removeChild(target.firstChild); }
                         while (doc.body.firstChild) { target.appendChild(document.adoptNode(doc.body.firstChild)); }
-                        var after = target.querySelector('details.murvc-coach-more');
+                        var after = target.querySelector('details.murvc-cw-more');
                         if (after && keepOpen) { after.open = true; }
                     };
                     var show = function (data) {

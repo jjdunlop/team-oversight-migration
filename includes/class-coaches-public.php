@@ -9,7 +9,10 @@ if (!defined('ABSPATH')) {
  * every public coach list from the coach profiles, the card renderer, the
  * style block and the Our coaches filter script. Since 1.83.0 it also
  * draws the home page scroller (mode="scroll"): a slowly looping row of
- * strip cards, moved by CSS alone, with no script. The Coaches editor's card
+ * strip cards, moved by CSS alone, with no script. Since 2.0.3 (club request,
+ * 7 Dec 2026) the Our coaches grid is a wall of portrait tiles, wider than the
+ * content column on a page with no sidebar, and its script opens a coach in a
+ * sheet (a native dialog) with Previous and Next. The Coaches editor's card
  * preview builds and draws its card with the same card_from_row() and
  * render_card(), so the preview and the site never differ.
  *
@@ -59,6 +62,17 @@ class TeamOversight_Coaches_Public {
     const SCROLL_LOOP_MIN = 4;
     /** Role => rank in every ordering: the top role (Lead coach or Head coach) first, then Coach, then assistants. */
     const RANKS = array('lead' => 0, 'coach' => 1, 'assistant' => 2);
+    /**
+     * A grid tile photo's sizes value (2.0.3): the tile's width at each
+     * screen width, for the wall's 2, 3 and 4 columns (4 only on a page
+     * with no sidebar). No image size is added: 2x phones take the 600px
+     * file, as WordPress has none between 300 and 600.
+     */
+    const GRID_SIZES = '(min-width: 1297px) 290px, (min-width: 960px) calc(25vw - 35px), (min-width: 904px) 270px, (min-width: 700px) calc(33.33vw - 32px), (min-width: 480px) calc(50vw - 38px), calc(50vw - 30px)';
+    /** The grid's first tiles whose photos load at once (2.0.3: a row of four). */
+    const GRID_EAGER = 4;
+    /** The arrow after Read more on a grid tile (2.0.3). */
+    const ARROW = '<svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16"><path d="M2.5 8h10M8.5 3.5 13 8l-4.5 4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
     /** Request caches; flush_cache() resets them (tests). */
     private static $rows = null;
@@ -409,13 +423,16 @@ class TeamOversight_Coaches_Public {
     }
 
     /**
-     * A card's roles as parts, each array(text, accent), in programs()
-     * order with the $first program's part moved to the front. The text is
-     * the role's word (TeamOversight_Coaches::role_label(): the program's
-     * top role is Lead coach or Head coach), then the role's Which team
-     * when one is set ("Head coach, State League 2 Women"), else the
-     * program's name ("Lead coach, Junior Academy"). The program decides
-     * the accent either way.
+     * A card's roles as parts, in programs() order with the $first
+     * program's part moved to the front. Each part is array(text, accent,
+     * key, word, team, rank). The text is the role's word
+     * (TeamOversight_Coaches::role_label(): the program's top role is Lead
+     * coach or Head coach), then the role's Which team when one is set
+     * ("Head coach, State League 2 Women"), else the program's name ("Lead
+     * coach, Junior Academy"). The program decides the accent either way.
+     * 2.0.3 added the rest for the grid tile, which prints the word and the
+     * team apart: key (the program's), word, team (the Which team, else the
+     * program's name) and rank (RANKS: 0 top role, 1 coach, 2 assistant).
      */
     private static function role_parts(array $card, $first = '') {
         $parts = array();
@@ -427,7 +444,15 @@ class TeamOversight_Coaches_Public {
                 continue;
             }
             $detail = isset($details[$key]) && is_scalar($details[$key]) ? trim((string) $details[$key]) : '';
-            $parts[$key] = array('text' => $word . ', ' . ($detail !== '' ? $detail : $program['label']), 'accent' => $program['accent']);
+            $team = $detail !== '' ? $detail : $program['label'];
+            $parts[$key] = array(
+                'text' => $word . ', ' . $team,
+                'accent' => $program['accent'],
+                'key' => (string) $key,
+                'word' => $word,
+                'team' => $team,
+                'rank' => self::rank($roles[$key]),
+            );
         }
         if ($first !== '' && isset($parts[$first])) {
             $parts = array($first => $parts[$first]) + $parts;
@@ -525,40 +550,67 @@ class TeamOversight_Coaches_Public {
     }
 
     /**
-     * The grid (Our coaches): the filter bar and the count line (only with
-     * no program, and only when a filter button would match a card), then
-     * every card with Read more. The filter script follows a grid with no
-     * program, once, whether or not it has a bar (1.82.1: it also opens the
-     * card a #coach-<id> address names).
+     * The grid (Our coaches), since 2.0.3 a wall of portrait tiles:
+     * <div class="murvc-coaches murvc-coaches--grid murvc-coaches--wide">,
+     * then, with no program, the bar (div.murvc-cw-bar: filter_bar()'s
+     * tools when a filter button would match a card, and the count line
+     * p.murvc-cw-count, "10 coaches", which the script rewrites for a
+     * filter), then the Full profiles' tiles in ul.murvc-cw-grid and the
+     * Name only profiles' slim rows in ul.murvc-cw-names (each list only
+     * when it has one), each card an li from render_card(). The index of a
+     * tile counts tiles only, so the first GRID_EAGER photos load at once.
+     * --wide lets styles() widen the wall past the content column, to four
+     * across, on a page with no sidebar (body.no-sidebar). The script
+     * follows every grid, once (2.0.3: the sheet is how a tile opens, so a
+     * grid with a program gets it too; with no script a tile's Read more
+     * opens in place).
      */
     private static function render_grid(array $cards, array $use) {
-        $items = '';
+        $tiles = '';
+        $rows = '';
         $have = array();
-        foreach (array_values($cards) as $i => $card) {
-            $items .= self::render_card($card, array('program' => $use['program'], 'index' => $i), 'grid');
+        $index = 0;
+        foreach (array_values($cards) as $card) {
+            if (isset($card['display']) && $card['display'] === 'full') {
+                $tiles .= self::render_card($card, array('program' => $use['program'], 'index' => $index), 'grid');
+                $index++;
+            } else {
+                $rows .= self::render_card($card, array('program' => $use['program'], 'index' => 0), 'grid');
+            }
             foreach (self::filter_keys($card) as $key) {
                 $have[$key] = true;
             }
         }
-        $bar = $use['program'] === '' ? self::filter_bar($have) : '';
-        $html = '<div class="murvc-coaches murvc-coaches--grid">' . $bar . '<div class="murvc-coach-grid">' . $items . '</div></div>';
-        // The script follows every grid with no program, bar or not (1.82.1): that is the page (grid_url()) a
-        // strip's #coach-<id> links land on, and the script opens that card's Read more.
-        return self::styles() . $html . ($use['program'] === '' ? self::filter_script() : '');
+        $bar = '';
+        if ($use['program'] === '') {
+            $count = count($cards);
+            $bar = '<div class="murvc-cw-bar">' . self::filter_bar($have)
+                . '<p class="murvc-cw-count" aria-live="polite">' . esc_html($count . ($count === 1 ? ' coach' : ' coaches')) . '</p></div>';
+        }
+        $html = '<div class="murvc-coaches murvc-coaches--grid murvc-coaches--wide">' . $bar
+            . ($tiles !== '' ? '<ul class="murvc-cw-grid" role="list">' . $tiles . '</ul>' : '')
+            . ($rows !== '' ? '<ul class="murvc-cw-names" role="list">' . $rows . '</ul>' : '')
+            . '</div>';
+        return self::styles() . $html . self::filter_script();
     }
 
     /**
-     * All, then one button per program with its filter on, in their order,
-     * leaving out any that would match no card ($have: filter key =>
-     * true); '' when only All would be left. The
-     * bar stays hidden until the script shows it, so without JavaScript
-     * every card shows and nobody sees buttons that do nothing.
+     * The grid's tools (2.0.3): All, then one button per program with its
+     * filter on, in their order, leaving out any that would match no card
+     * ($have: filter key => true), each after a dot in the program's colour
+     * (div.murvc-cw-filters, role group, labelled Show coaches for); then
+     * the same choice as a select (label.murvc-cw-pick: Show coaches for,
+     * All programs, each program), which styles() shows in place of the
+     * buttons under 700px. '' when only All would be left. The tools
+     * (div.murvc-cw-tools) stay hidden until the script shows them, so
+     * without JavaScript every coach shows and nobody sees controls that do
+     * nothing.
      */
     private static function filter_bar(array $have) {
         $buttons = array();
         foreach (self::programs() as $key => $program) {
             if (!empty($program['filter']) && isset($have[$key])) {
-                $buttons[$key] = array(intval($program['order']), $key, $program['label']);
+                $buttons[$key] = array(intval($program['order']), $key, $program['label'], $program['accent']);
             }
         }
         if (empty($buttons)) {
@@ -570,53 +622,59 @@ class TeamOversight_Coaches_Public {
             }
             return strcmp($a[1], $b[1]);
         });
-        $html = '<div class="murvc-coach-filters" role="group" aria-label="Show coaches for" hidden>'
+        $html = '<div class="murvc-cw-tools" hidden><div class="murvc-cw-filters" role="group" aria-label="' . esc_attr('Show coaches for') . '">'
             . '<button type="button" data-filter="all" aria-pressed="true">' . esc_html('All') . '</button>';
+        $options = '<option value="all">' . esc_html('All programs') . '</option>';
         foreach ($buttons as $button) {
-            $html .= '<button type="button" data-filter="' . esc_attr($button[1]) . '" aria-pressed="false">' . esc_html($button[2]) . '</button>';
+            $dot = 'murvc-cw-dot' . ($button[3] === 'red' ? ' murvc-cw-dot--red' : '');
+            $html .= '<button type="button" data-filter="' . esc_attr($button[1]) . '" aria-pressed="false"><span class="' . esc_attr($dot) . '" aria-hidden="true"></span>' . esc_html($button[2]) . '</button>';
+            $options .= '<option value="' . esc_attr($button[1]) . '">' . esc_html($button[2]) . '</option>';
         }
-        return $html . '</div><p class="murvc-coach-count" aria-live="polite"></p>';
+        return $html . '</div><label class="murvc-cw-pick"><span class="murvc-cw-pick-label">' . esc_html('Show coaches for') . '</span>'
+            . '<select autocomplete="off">' . $options . '</select></label></div>';
     }
 
     /**
      * One card's HTML: $mode 'strip' (an <li>, for a .murvc-coach-list) or
-     * 'grid' (an <article id="coach-<id>">, for a .murvc-coach-grid); ''
-     * for any other mode. $ctx: program (the strip's or the selected grid's
-     * program: its role comes first, and a strip shows only that role;
-     * with none, or a card without it, the card's first role is used),
-     * index (the card's place in the list: the first three grid photos load
-     * at once), eager (optional, 1.83.0: true loads a strip card's photo at
-     * once too when its index is under three; the scroller passes it) and
-     * grid_url (optional; the Our coaches address the strip card's name and
-     * Read more link to, else grid_url()).
+     * 'grid' (2.0.3: an <li class="murvc-cw-item">, for ul.murvc-cw-grid or
+     * ul.murvc-cw-names; grid_item() draws it); '' for any other mode.
+     * $ctx: program (the strip's or the selected grid's program: its role
+     * comes first, and a strip shows only that role; with none, or a card
+     * without it, the card's first role is used), index (the card's place
+     * in the list: the first three strip photos load at once where eager is
+     * set, the first GRID_EAGER grid tile photos always), eager (optional,
+     * 1.83.0: true loads a strip card's photo at once too when its index is
+     * under three; the scroller passes it) and grid_url (optional; the Our
+     * coaches address the strip card's name and Read more link to, else
+     * grid_url()).
      *
      * A strip card is the face, the role, the name (linked to its grid card
      * for a Full profile when there is a grid page), the chips when set, the
      * intro and (1.82.1), when there is a grid page and has_more(), a Read
-     * more link to the same grid card; a grid card has every role on its
-     * role line and, for a Full profile when has_more(), the Read more
-     * details. has_more() decides both, so they never disagree. A Name only
-     * card (--min) is the role and the name only. --red when the first role
-     * shown is on a red program. The editor's preview calls
-     * this with card_from_row()'s card and wraps it as the site does: a
-     * strip card inside .murvc-coaches.murvc-coaches--strip >
-     * .murvc-coach-strip > ul.murvc-coach-list, a grid card inside
-     * .murvc-coaches.murvc-coaches--grid > .murvc-coach-grid, after styles().
+     * more link to the same grid card; a grid tile has every role and, for a
+     * Full profile when has_more(), Read more. has_more() decides both, so
+     * they never disagree. A Name only strip card (--min) is the role and
+     * the name only. --red when the first role shown is on a red program.
+     * The editor's preview calls this with card_from_row()'s card and wraps
+     * it as the site does: a strip card inside
+     * .murvc-coaches.murvc-coaches--strip > .murvc-coach-strip >
+     * ul.murvc-coach-list, a grid card (2.0.3) inside
+     * .murvc-coaches.murvc-coaches--grid > ul.murvc-cw-grid, with
+     * --cw-cols:3 and no --wide, after styles().
      */
     public static function render_card(array $card, array $ctx, $mode) {
         if ($mode !== 'strip' && $mode !== 'grid') {
             return '';
         }
-        $grid = $mode === 'grid';
+        if ($mode === 'grid') {
+            return self::grid_item($card, $ctx);
+        }
         $id = intval(isset($card['id']) ? $card['id'] : 0);
         $full = isset($card['display']) && $card['display'] === 'full';
         $program = isset($ctx['program']) && is_string($ctx['program']) ? $ctx['program'] : '';
         $index = isset($ctx['index']) ? max(0, intval($ctx['index'])) : 0;
-        $eager = $grid || !empty($ctx['eager']);
-        $parts = self::role_parts($card, $program);
-        if (!$grid) {
-            $parts = array_slice($parts, 0, 1);
-        }
+        $eager = !empty($ctx['eager']);
+        $parts = array_slice(self::role_parts($card, $program), 0, 1);
 
         $classes = 'murvc-coach-card';
         if (!empty($parts) && $parts[0]['accent'] === 'red') {
@@ -628,17 +686,13 @@ class TeamOversight_Coaches_Public {
 
         $body = '';
         if (!empty($parts)) {
-            $texts = array();
-            foreach ($parts as $part) {
-                $texts[] = $part['text'];
-            }
-            $body .= '<p class="murvc-coach-role">' . esc_html(implode(' · ', $texts)) . '</p>';
+            $body .= '<p class="murvc-coach-role">' . esc_html($parts[0]['text']) . '</p>';
         }
         $plain_name = isset($card['name']) ? (string) $card['name'] : '';
         $name = esc_html($plain_name);
         // The strip card's links (a Full profile's name, and Read more) go to its card on the Our coaches page.
         $link = '';
-        if (!$grid && $full && $id > 0) {
+        if ($full && $id > 0) {
             $url = array_key_exists('grid_url', $ctx) ? (string) $ctx['grid_url'] : self::grid_url();
             if ($url !== '') {
                 $link = $url . '#coach-' . $id;
@@ -647,29 +701,115 @@ class TeamOversight_Coaches_Public {
         }
         $body .= '<h3 class="murvc-coach-name">' . $name . '</h3>';
         if ($full) {
-            foreach (isset($card['chips']) && is_array($card['chips']) ? $card['chips'] : array() as $chip) {
-                $text = is_array($chip) && isset($chip['text']) ? trim((string) $chip['text']) : '';
-                if ($text === '') {
-                    continue;
-                }
-                $title = isset($chip['title']) ? (string) $chip['title'] : '';
-                $body .= '<p class="murvc-coach-chip"' . ($title !== '' ? ' title="' . esc_attr($title) . '"' : '') . '>' . esc_html($text) . '</p>';
+            foreach (self::chip_list($card) as $chip) {
+                $body .= '<p class="murvc-coach-chip"' . ($chip['title'] !== '' ? ' title="' . esc_attr($chip['title']) . '"' : '') . '>' . esc_html($chip['text']) . '</p>';
             }
             if (!empty($card['intro'])) {
                 $body .= '<p class="murvc-coach-intro">' . esc_html((string) $card['intro']) . '</p>';
             }
-            if ($grid) {
-                $body .= self::more($card);
-            } elseif ($link !== '' && self::has_more($card)) {
+            if ($link !== '' && self::has_more($card)) {
                 $body .= '<p class="murvc-coach-more"><a href="' . esc_url($link) . '" aria-label="' . esc_attr('Read more about ' . $plain_name) . '">' . esc_html('Read more') . '</a></p>';
             }
         }
-        $inner = ($full ? self::face($card, $grid, $index, $eager) : '') . '<div class="murvc-coach-body">' . $body . '</div>';
-
-        if ($grid) {
-            return '<article class="' . esc_attr($classes) . '" id="coach-' . $id . '" data-filters="' . esc_attr(implode(' ', self::filter_keys($card))) . '">' . $inner . '</article>';
-        }
+        $inner = ($full ? self::face($card, false, $index, $eager) : '') . '<div class="murvc-coach-body">' . $body . '</div>';
         return '<li class="' . esc_attr($classes) . '">' . $inner . '</li>';
+    }
+
+    /**
+     * A grid card (2.0.3), as the Our coaches wall draws it. Both kinds are
+     * <li class="murvc-cw-item" data-filters="KEYS"> (filter_keys(),
+     * space-separated; the script hides the li) holding an
+     * <article id="coach-<id>">, with murvc-cw-red when the first role
+     * shown is on a red program.
+     *
+     * A Full profile is a tile, article.murvc-cw-tile (plus
+     * murvc-cw-tile--more when has_more()): div.murvc-cw-photo (face()),
+     * then div.murvc-cw-body with h2.murvc-cw-name, div.murvc-cw-roles
+     * (every role, role_html(), the ctx program's first), the chips
+     * (ul.murvc-cw-chips, an li each with its title), the intro
+     * (p.murvc-cw-intro) and, when has_more(), a hidden
+     * button.murvc-cw-open (Read more, with about NAME for screen readers;
+     * the script shows it and opens the sheet from it) and more()'s
+     * details.murvc-cw-more (it opens in place without the script). A Name
+     * only profile is a slim row, article.murvc-cw-row: the h2 and the
+     * roles only.
+     */
+    private static function grid_item(array $card, array $ctx) {
+        $id = intval(isset($card['id']) ? $card['id'] : 0);
+        $full = isset($card['display']) && $card['display'] === 'full';
+        $program = isset($ctx['program']) && is_string($ctx['program']) ? $ctx['program'] : '';
+        $index = isset($ctx['index']) ? max(0, intval($ctx['index'])) : 0;
+        $parts = self::role_parts($card, $program);
+        $red = !empty($parts) && $parts[0]['accent'] === 'red';
+        $plain_name = isset($card['name']) ? (string) $card['name'] : '';
+
+        $body = '<h2 class="murvc-cw-name">' . esc_html($plain_name) . '</h2>';
+        if (!empty($parts)) {
+            $body .= '<div class="murvc-cw-roles">';
+            foreach ($parts as $part) {
+                $body .= self::role_html($part);
+            }
+            $body .= '</div>';
+        }
+        $open = '<li class="murvc-cw-item" data-filters="' . esc_attr(implode(' ', self::filter_keys($card))) . '">';
+        if (!$full) {
+            return $open . '<article class="' . esc_attr('murvc-cw-row' . ($red ? ' murvc-cw-red' : '')) . '" id="coach-' . $id . '">' . $body . '</article></li>';
+        }
+
+        $chips = '';
+        foreach (self::chip_list($card) as $chip) {
+            $chips .= '<li' . ($chip['title'] !== '' ? ' title="' . esc_attr($chip['title']) . '"' : '') . '>' . esc_html($chip['text']) . '</li>';
+        }
+        if ($chips !== '') {
+            $body .= '<ul class="murvc-cw-chips" role="list">' . $chips . '</ul>';
+        }
+        if (!empty($card['intro'])) {
+            $body .= '<p class="murvc-cw-intro">' . esc_html((string) $card['intro']) . '</p>';
+        }
+        $more = self::has_more($card);
+        if ($more) {
+            $body .= '<button type="button" class="murvc-cw-open" aria-haspopup="dialog" hidden>' . self::read_more_words($plain_name) . '</button>'
+                . self::more($card);
+        }
+        $classes = 'murvc-cw-tile' . ($more ? ' murvc-cw-tile--more' : '') . ($red ? ' murvc-cw-red' : '');
+        return $open . '<article class="' . esc_attr($classes) . '" id="coach-' . $id . '">'
+            . self::face($card, true, $index, true) . '<div class="murvc-cw-body">' . $body . '</div></article></li>';
+    }
+
+    /**
+     * One role on a grid card (2.0.3): p.murvc-cw-role (plus
+     * murvc-cw-role--red on a red program) with data-program (the program's
+     * key) and data-rank (0 top role, 1 coach, 2 assistant), which the
+     * script reads to put the chosen program's role first and its lead
+     * coaches first. Inside: Also: (styles() shows it before the second
+     * role only), the role's word, a comma for screen readers and the team
+     * (the Which team, else the program's name).
+     */
+    private static function role_html(array $part) {
+        $classes = 'murvc-cw-role' . ($part['accent'] === 'red' ? ' murvc-cw-role--red' : '');
+        return '<p class="' . esc_attr($classes) . '" data-program="' . esc_attr($part['key']) . '" data-rank="' . intval($part['rank']) . '">'
+            . '<span class="murvc-cw-also">' . esc_html('Also: ') . '</span>'
+            . '<span class="murvc-cw-role-word">' . esc_html($part['word']) . '</span>'
+            . '<span class="murvc-cw-sep">' . esc_html(', ') . '</span>'
+            . '<span class="murvc-cw-role-team">' . esc_html($part['team']) . '</span></p>';
+    }
+
+    /** Read more, then about NAME for screen readers, then the arrow: a grid tile's button and its details' summary (2.0.3). */
+    private static function read_more_words($name) {
+        return esc_html('Read more') . '<span class="murvc-cw-sr">' . esc_html(' about ' . $name) . '</span>' . self::ARROW;
+    }
+
+    /** A card's accreditation chips that have text, in order, each array(text, title). */
+    private static function chip_list(array $card) {
+        $out = array();
+        foreach (isset($card['chips']) && is_array($card['chips']) ? $card['chips'] : array() as $chip) {
+            $text = is_array($chip) && isset($chip['text']) ? trim((string) $chip['text']) : '';
+            if ($text === '') {
+                continue;
+            }
+            $out[] = array('text' => $text, 'title' => isset($chip['title']) ? (string) $chip['title'] : '');
+        }
+        return $out;
     }
 
     /**
@@ -677,23 +817,32 @@ class TeamOversight_Coaches_Public {
      * image), else the initials. alt is empty because the name is printed
      * beside it. wp_get_attachment_image(), never the post-thumbnail
      * functions, so the site's featured-image filters never run on it; its
-     * output is not escaped again. $eager: the first three ($index under 3)
-     * load at once (the grid, the scroller), every other photo lazily.
+     * output is not escaped again. A strip card's face: div.murvc-coach-face
+     * with img.murvc-coach-img (sizes 64px) or span.murvc-coach-initials;
+     * with $eager the first three ($index under 3) load at once (the
+     * scroller), every other photo lazily. A grid tile's (2.0.3):
+     * div.murvc-cw-photo with img.murvc-cw-img (sizes GRID_SIZES) or
+     * span.murvc-cw-mono (the initials on the program's colour); the first
+     * GRID_EAGER load at once.
      */
     private static function face(array $card, $grid, $index, $eager = false) {
         $photo = intval(isset($card['photo_id']) ? $card['photo_id'] : 0);
         $img = '';
         if ($photo > 0) {
             $img = (string) wp_get_attachment_image($photo, 'medium', false, array(
-                'class' => 'murvc-coach-img',
+                'class' => $grid ? 'murvc-cw-img' : 'murvc-coach-img',
                 'alt' => '',
-                'loading' => ($eager && $index < 3) ? 'eager' : 'lazy',
+                'loading' => ($eager && $index < ($grid ? self::GRID_EAGER : 3)) ? 'eager' : 'lazy',
                 'decoding' => 'async',
-                'sizes' => $grid ? '88px' : '64px',
+                'sizes' => $grid ? self::GRID_SIZES : '64px',
             ));
         }
+        $initials = esc_html(self::initials(isset($card['name']) ? $card['name'] : ''));
+        if ($grid) {
+            return '<div class="murvc-cw-photo">' . ($img !== '' ? $img : '<span class="murvc-cw-mono" aria-hidden="true">' . $initials . '</span>') . '</div>';
+        }
         if ($img === '') {
-            $img = '<span class="murvc-coach-initials" aria-hidden="true">' . esc_html(self::initials(isset($card['name']) ? $card['name'] : '')) . '</span>';
+            $img = '<span class="murvc-coach-initials" aria-hidden="true">' . $initials . '</span>';
         }
         return '<div class="murvc-coach-face">' . $img . '</div>';
     }
@@ -714,7 +863,16 @@ class TeamOversight_Coaches_Public {
         return $bio !== '' || !empty($highlights) || !empty($card['background']);
     }
 
-    /** Read more (grid, Full profile): the bio's paragraphs (a blank line starts one), the highlights and the playing background; '' unless has_more(). */
+    /**
+     * Read more on a grid tile (Full profile; 2.0.3):
+     * details.murvc-cw-more > summary (read_more_words()) and
+     * div.murvc-cw-panel: the bio's paragraphs (a blank line starts one),
+     * Highlights (h3.murvc-cw-label) over ul.murvc-cw-highlights, and the
+     * playing background (p.murvc-cw-background); '' unless has_more(). The
+     * intro stays on the tile (the sheet copies it from there). The script
+     * hides the details and opens the sheet in its place; without it the
+     * details open in place.
+     */
     private static function more(array $card) {
         if (!self::has_more($card)) {
             return '';
@@ -729,16 +887,17 @@ class TeamOversight_Coaches_Public {
         }
         $highlights = isset($card['highlights']) && is_array($card['highlights']) ? $card['highlights'] : array();
         if (!empty($highlights)) {
-            $html .= '<ul class="murvc-coach-highlights">';
+            $html .= '<h3 class="murvc-cw-label">' . esc_html('Highlights') . '</h3><ul class="murvc-cw-highlights" role="list">';
             foreach ($highlights as $item) {
                 $html .= '<li>' . esc_html((string) $item) . '</li>';
             }
             $html .= '</ul>';
         }
         if (!empty($card['background'])) {
-            $html .= '<p class="murvc-coach-background">' . esc_html($card['background']) . '</p>';
+            $html .= '<p class="murvc-cw-background">' . esc_html($card['background']) . '</p>';
         }
-        return $html === '' ? '' : '<details class="murvc-coach-more"><summary>' . esc_html('Read more') . '</summary>' . $html . '</details>';
+        $name = isset($card['name']) ? (string) $card['name'] : '';
+        return $html === '' ? '' : '<details class="murvc-cw-more"><summary>' . self::read_more_words($name) . '</summary><div class="murvc-cw-panel">' . $html . '</div></details>';
     }
 
     /** "JD" for "Jo Dee Doe": the first letter of the first and last words, upper-cased (a word's first letter or digit, skipping a leading quote or bracket). */
@@ -779,6 +938,23 @@ class TeamOversight_Coaches_Public {
      * only while such focus is in it, so no offset outlives the focus; reduced
      * motion stops it, hides the copy and lets the row be scrolled by hand.
      * A row too short to loop scrolls by hand, from the keyboard too.
+     *
+     * The grid (2.0.3) has its own block, every rule scoped to
+     * .murvc-coaches--grid or body.no-sidebar .murvc-coaches--wide, so no
+     * strip or scroller rule changed. Columns: --cw-cols 2, 3 from 700px,
+     * and 4 from 960px only for --wide under body.no-sidebar, where the
+     * lists widen to --cw-wall (at most 1216px) around the content
+     * column's centre; the bar keeps the column. The select shows under
+     * 700px, the buttons from 700px (an unpressed button's border is
+     * #6b7890, 3:1). A tile's intro shows from 600px (two lines) and, on a
+     * tile with Read more, not on phones. The sheet (dialog.murvc-cw-sheet,
+     * made by the script) fills a phone screen under 760px; under 360px its
+     * Previous and Next buttons say only that. Without the script
+     * (.murvc-cw-js not set) Read more opens the tile full width in place,
+     * and a #coach-<id> address does too where ::details-content is
+     * supported, else rings it; the photo of an opened tile is never wider
+     * than a closed tile (GRID_SIZES describes that width). Reduced motion
+     * stops every animation; forced colours get borders.
      */
     public static function styles() {
         if (!empty(self::$printed['styles'])) {
@@ -793,7 +969,6 @@ class TeamOversight_Coaches_Public {
         .murvc-coach-list{display:flex;gap:12px}
         .murvc-coaches--strip .murvc-coach-card{flex:0 0 78%;scroll-snap-align:start}
         @media (min-width:600px){.murvc-coaches--strip .murvc-coach-card{flex-basis:calc((100% - 12px)/2.3)}}
-        .murvc-coach-grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fill,minmax(min(19rem,100%),1fr))}
         .murvc-coach-card{display:flex;gap:12px;align-items:flex-start;min-width:0;box-sizing:border-box;background:var(--cc-bg);border-left:5px solid var(--cc-blue);border-radius:8px;padding:14px 16px}
         .murvc-coach-card[hidden]{display:none}
         .murvc-coach-card--red{border-left-color:var(--cc-red)}
@@ -809,16 +984,6 @@ class TeamOversight_Coaches_Public {
         .murvc-coach-name a{color:inherit;text-decoration:none}
         .murvc-coach-intro{margin:0 0 4px;font-size:14px;color:var(--cc-muted)}
         .murvc-coach-chip{display:inline-block;margin:2px 6px 6px 0;padding:2px 10px;border-radius:12px;font-size:12px;font-weight:600;background:#fff;border:1px solid var(--cc-border);color:var(--cc-navy)}
-        .murvc-coaches--grid .murvc-coach-face{flex-basis:88px}
-        .murvc-coaches--grid .murvc-coach-img,.murvc-coaches--grid .murvc-coach-initials{width:88px;height:88px}
-        .murvc-coach-filters{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}
-        .murvc-coach-filters[hidden]{display:none}
-        .murvc-coach-filters button{font:inherit;font-size:14px;padding:6px 14px;border-radius:20px;border:2px solid var(--cc-blue);background:#fff;color:var(--cc-blue);cursor:pointer;text-transform:none}
-        .murvc-coach-filters button[aria-pressed=true]{background:var(--cc-blue);color:#fff}
-        .murvc-coach-more summary{cursor:pointer;color:var(--cc-blue);font-weight:600}
-        .murvc-coach-more p{margin:6px 0}
-        .murvc-coaches .murvc-coach-highlights{list-style:disc;margin:6px 0;padding-left:1.2em}
-        .murvc-coach-background{color:var(--cc-muted)}
         .murvc-coaches p.murvc-coach-more{margin:6px 0 0;font-size:14px}
         .murvc-coach-all a{display:inline-block;padding:8px 16px;border:2px solid var(--cc-blue);border-radius:6px;color:var(--cc-blue);font-weight:700;text-decoration:none}
         .murvc-coaches--scroll{overflow-x:auto;overflow-y:hidden;padding-bottom:6px}
@@ -835,20 +1000,199 @@ class TeamOversight_Coaches_Public {
         .murvc-coaches--loop:hover .murvc-coach-track{animation-play-state:paused}
         .murvc-coaches--loop .murvc-coach-track:has(a:focus-visible){animation:none}
         @media (prefers-reduced-motion:reduce){.murvc-coaches--loop,.murvc-coaches--loop:has(a:focus-visible){overflow-x:auto;overflow-y:hidden;padding-bottom:6px}.murvc-coaches--loop .murvc-coach-track{animation:none}.murvc-coaches--scroll .murvc-coach-list[aria-hidden=true]{display:none}}
+        .murvc-coaches--grid{--cw-cols:2;--cw-gap:12px;--cw-radius:14px;--cw-text:#3a4352;--cw-line:#6b7890;--cw-title:var(--title-font,"Raleway",arial,helvetica,sans-serif);--cw-wall:min(1216px,calc(100vw - 81px));margin:20px 0 40px}
+        @media (min-width:600px){.murvc-coaches--grid{--cw-gap:16px}}
+        @media (min-width:700px){.murvc-coaches--grid{--cw-cols:3}}
+        @media (min-width:960px){.murvc-coaches--grid{--cw-gap:20px}body.no-sidebar .murvc-coaches--wide{--cw-cols:4}}
+        @media (min-width:1320px){.murvc-coaches--grid{--cw-gap:24px}}
+        @media (min-width:960px){body.no-sidebar .murvc-coaches--wide .murvc-cw-grid,body.no-sidebar .murvc-coaches--wide .murvc-cw-names{box-sizing:border-box;width:var(--cw-wall);max-width:none;margin-left:calc(50% - var(--cw-wall) / 2);margin-right:0}body.no-sidebar .murvc-coaches--wide .murvc-cw-bar{margin-right:calc(50% - var(--cw-wall) / 2)}}
+        .murvc-coaches--grid .murvc-cw-sr,.murvc-coaches--grid .murvc-cw-sep{position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip:rect(0,0,0,0);clip-path:inset(50%);white-space:nowrap}
+        .murvc-coaches--grid button{-webkit-appearance:none;appearance:none;margin:0;font:inherit;letter-spacing:normal;text-transform:none;text-decoration:none;text-shadow:none;box-shadow:none;cursor:pointer}
+        .murvc-coaches--grid .murvc-cw-dot{display:inline-block;flex:none;width:8px;height:8px;border-radius:50%;background:var(--cc-blue)}
+        .murvc-coaches--grid .murvc-cw-dot--red{background:var(--cc-red)}
+        .murvc-coaches--grid .murvc-cw-bar{margin:0 0 20px}
+        .murvc-coaches--grid .murvc-cw-tools[hidden],.murvc-coaches--grid .murvc-cw-grid[hidden],.murvc-coaches--grid .murvc-cw-names[hidden]{display:none}
+        .murvc-coaches--grid .murvc-cw-filters{display:none;flex-wrap:wrap;gap:8px}
+        .murvc-coaches--grid .murvc-cw-filters button{display:inline-flex;align-items:center;gap:7px;min-height:44px;padding:10px 15px;border:1px solid var(--cw-line);border-radius:999px;background:#fff;color:var(--cc-navy);font-size:14px;font-weight:500;line-height:1.2;white-space:nowrap;transition:background-color .15s,border-color .15s,color .15s}
+        .murvc-coaches--grid .murvc-cw-filters button:hover,.murvc-coaches--grid .murvc-cw-filters button:focus,.murvc-coaches--grid .murvc-cw-filters button:active{background:#fff;border-color:var(--cc-blue);color:var(--cc-blue)}
+        .murvc-coaches--grid .murvc-cw-filters button[aria-pressed=true],.murvc-coaches--grid .murvc-cw-filters button[aria-pressed=true]:hover,.murvc-coaches--grid .murvc-cw-filters button[aria-pressed=true]:focus{background:var(--cc-blue);border-color:var(--cc-blue);color:#fff}
+        .murvc-coaches--grid .murvc-cw-filters button[aria-pressed=true] .murvc-cw-dot{box-shadow:0 0 0 2px #fff}
+        .murvc-coaches--grid .murvc-cw-filters button:focus{outline:none}
+        .murvc-coaches--grid .murvc-cw-filters button:focus-visible{outline:2px solid var(--cc-navy);outline-offset:2px}
+        .murvc-coaches--grid .murvc-cw-pick{display:block;margin:0}
+        .murvc-coaches--grid .murvc-cw-pick-label{display:block;margin:0 0 6px;font-size:12px;font-weight:700;line-height:1.3;letter-spacing:.07em;text-transform:uppercase;color:var(--cc-muted)}
+        .murvc-coaches--grid .murvc-cw-pick select{-webkit-appearance:none;appearance:none;display:block;box-sizing:border-box;width:100%;max-width:100%;height:auto;min-height:48px;margin:0;padding:11px 44px 11px 14px;border:1px solid #6b7890;border-radius:10px;background:#fff url("data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'14\' height=\'9\' viewBox=\'0 0 14 9\'%3E%3Cpath d=\'M1 1l6 6 6-6\' fill=\'none\' stroke=\'%230f2a52\' stroke-width=\'2.4\'/%3E%3C/svg%3E") no-repeat right 16px center;color:var(--cc-navy);font:inherit;font-size:16px;font-weight:600;line-height:1.3;text-transform:none;cursor:pointer}
+        .murvc-coaches--grid .murvc-cw-pick select:focus{outline:none;border-color:var(--cc-blue)}
+        .murvc-coaches--grid .murvc-cw-pick select:focus-visible{outline:2px solid var(--cc-blue);outline-offset:2px}
+        @media (min-width:700px){.murvc-coaches--grid .murvc-cw-filters{display:flex}.murvc-coaches--grid .murvc-cw-pick{display:none}}
+        .murvc-coaches--grid .murvc-cw-count{margin:14px 0 0;font-size:15px;line-height:1.4;color:var(--cc-muted)}
+        .murvc-coaches--grid .murvc-cw-count strong{font-family:var(--cw-title);font-size:19px;font-weight:700;color:var(--cc-navy)}
+        .murvc-coaches--grid .murvc-cw-count .murvc-cw-dot{width:10px;height:10px;margin:0 9px 2px 0;vertical-align:middle}
+        .murvc-coaches--grid .murvc-cw-grid,.murvc-coaches--grid .murvc-cw-names{display:flex;flex-wrap:wrap;justify-content:center;gap:var(--cw-gap);margin:0;padding:0;list-style:none}
+        .murvc-coaches--grid .murvc-cw-names{row-gap:12px;margin-top:calc(var(--cw-gap) + 8px)}
+        .murvc-coaches--grid .murvc-cw-item{display:flex;flex:0 0 calc((100% - (var(--cw-cols) - 1) * var(--cw-gap)) / var(--cw-cols) - .1px);min-width:0;margin:0;padding:0}
+        .murvc-coaches--grid .murvc-cw-item[hidden]{display:none}
+        .murvc-coaches--grid .murvc-cw-tile{--cw-accent:var(--cc-blue);position:relative;display:flex;flex-direction:column;flex:1 1 auto;min-width:0;margin:0;border-radius:var(--cw-radius);background:var(--cc-bg);color:var(--cw-text);box-shadow:0 1px 2px rgba(15,42,82,.07);scroll-margin-top:96px;transition:box-shadow .2s ease,transform .2s ease}
+        .murvc-coaches--grid .murvc-cw-row{--cw-accent:var(--cc-blue);display:block;flex:1 1 auto;min-width:0;margin:0;padding:12px 14px 10px;border-left:4px solid var(--cw-accent);border-radius:10px;background:var(--cc-bg);color:var(--cw-text);overflow-wrap:break-word;scroll-margin-top:96px}
+        .murvc-coaches--grid .murvc-cw-red{--cw-accent:var(--cc-red)}
+        .murvc-coaches--grid .murvc-cw-photo{container-type:inline-size;aspect-ratio:1/1;overflow:hidden;border-radius:var(--cw-radius) var(--cw-radius) 0 0;border-bottom:4px solid var(--cw-accent);background:#dfe5ee}
+        .murvc-coaches--grid .murvc-cw-photo img{display:block;width:100%;height:100%;max-width:none;margin:0;object-fit:cover;object-position:50% 25%;transition:transform .35s ease}
+        .murvc-coaches--grid .murvc-cw-mono{display:flex;align-items:center;justify-content:center;width:100%;height:100%;background:repeating-linear-gradient(135deg,rgba(255,255,255,.07) 0 2px,transparent 2px 14px),linear-gradient(150deg,#2c64c0 0%,var(--cc-blue) 48%,var(--cc-navy) 100%);color:#fff;font-family:var(--cw-title);font-size:56px;font-size:30cqi;font-weight:700;line-height:1;letter-spacing:.03em;text-shadow:0 2px 14px rgba(8,22,46,.3)}
+        .murvc-coaches--grid .murvc-cw-red .murvc-cw-mono{background:repeating-linear-gradient(135deg,rgba(255,255,255,.08) 0 2px,transparent 2px 14px),linear-gradient(150deg,#e0304a 0%,var(--cc-red) 48%,#7a0a1c 100%)}
+        .murvc-coaches--grid .murvc-cw-body{display:flex;flex-direction:column;flex:1 1 auto;min-width:0;padding:12px 12px 14px;overflow-wrap:break-word}
+        .murvc-coaches--grid .murvc-cw-name{clear:none;margin:0 0 6px;padding:0;font-family:var(--cw-title);font-size:16px;font-weight:700;line-height:1.25;letter-spacing:0;text-transform:none;text-wrap:pretty;color:var(--cc-navy)}
+        .murvc-coaches--grid .murvc-cw-roles{margin:0}
+        .murvc-coaches--grid .murvc-cw-role{margin:0 0 6px;font-size:14px;line-height:1.35;color:var(--cw-text)}
+        .murvc-coaches--grid .murvc-cw-role-word{display:block;margin:0 0 1px;font-size:12px;font-weight:700;line-height:1.3;letter-spacing:.06em;text-transform:uppercase;color:var(--cc-blue)}
+        .murvc-coaches--grid .murvc-cw-role--red .murvc-cw-role-word{color:var(--cc-red)}
+        .murvc-coaches--grid .murvc-cw-role-team{display:block;text-wrap:pretty}
+        .murvc-coaches--grid .murvc-cw-also{display:none}
+        .murvc-coaches--grid .murvc-cw-role+.murvc-cw-role{position:relative;margin:0 0 4px;padding:0 0 0 14px;color:var(--cc-muted)}
+        .murvc-coaches--grid .murvc-cw-role+.murvc-cw-role::before{content:"";position:absolute;top:.45em;left:1px;width:7px;height:7px;border-radius:50%;background:var(--cc-blue)}
+        .murvc-coaches--grid .murvc-cw-role+.murvc-cw-role--red::before{background:var(--cc-red)}
+        .murvc-coaches--grid .murvc-cw-role+.murvc-cw-role .murvc-cw-role-word,.murvc-coaches--grid .murvc-cw-role+.murvc-cw-role .murvc-cw-role-team{display:inline;margin:0;font-size:inherit;font-weight:inherit;letter-spacing:normal;text-transform:none;color:inherit}
+        .murvc-coaches--grid .murvc-cw-role+.murvc-cw-role .murvc-cw-sep{position:static;width:auto;height:auto;margin:0;overflow:visible;clip:auto;clip-path:none;white-space:normal}
+        .murvc-coaches--grid .murvc-cw-role:nth-child(2) .murvc-cw-also{display:inline;font-weight:600;color:var(--cw-text)}
+        .murvc-coaches--grid .murvc-cw-chips{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0 0;padding:0;list-style:none}
+        .murvc-coaches--grid .murvc-cw-chips li{max-width:100%;margin:0;padding:3px 9px;border:1px solid var(--cc-border);border-radius:12px;background:#fff;font-size:12px;font-weight:600;line-height:1.35;color:var(--cc-navy)}
+        .murvc-coaches--grid .murvc-cw-intro{margin:8px 0 0;font-size:14px;line-height:1.45;color:var(--cc-muted)}
+        @media (max-width:599px){.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{display:none}}
+        @media (min-width:600px){.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;overflow:hidden}}
+        .murvc-coaches--grid .murvc-cw-open,.murvc-coaches--grid .murvc-cw-more>summary{display:inline-flex;align-items:center;gap:6px;align-self:flex-start;min-height:32px;margin:auto 0 0;padding:10px 0 0;border:0;background:none;color:var(--cc-blue);font-size:14px;font-weight:600;line-height:1.3}
+        .murvc-coaches--grid .murvc-cw-open[hidden]{display:none}
+        .murvc-coaches--grid .murvc-cw-open:hover,.murvc-coaches--grid .murvc-cw-open:focus,.murvc-coaches--grid .murvc-cw-open:active{background:none;color:var(--cc-navy);outline:none}
+        .murvc-coaches--grid .murvc-cw-open svg,.murvc-coaches--grid .murvc-cw-more>summary svg{flex:none;transition:transform .2s ease}
+        .murvc-coaches--grid .murvc-cw-open::after,.murvc-coaches--grid .murvc-cw-more>summary::after{content:"";position:absolute;top:0;right:0;bottom:0;left:0;z-index:1;border-radius:var(--cw-radius)}
+        .murvc-coaches--grid .murvc-cw-open:focus-visible::after,.murvc-coaches--grid .murvc-cw-more>summary:focus-visible::after{outline:3px solid var(--cc-blue);outline-offset:3px}
+        .murvc-coaches--grid .murvc-cw-more{margin:auto 0 0}
+        .murvc-coaches--grid .murvc-cw-more>summary{list-style:none;cursor:pointer}
+        .murvc-coaches--grid .murvc-cw-more>summary::-webkit-details-marker{display:none}
+        .murvc-coaches--grid .murvc-cw-more>summary:focus{outline:none}
+        .murvc-coaches--grid .murvc-cw-more[open]>summary::after{content:none}
+        .murvc-coaches--grid .murvc-cw-more[open]>summary svg{transform:rotate(90deg)}
+        .murvc-coaches--grid .murvc-cw-more[open]>summary:focus-visible{outline:3px solid var(--cc-blue);outline-offset:2px}
+        .murvc-coaches--grid.murvc-cw-js .murvc-cw-more{display:none}
+        .murvc-coaches--grid:not(.murvc-cw-js) .murvc-cw-tile:target,.murvc-coaches--grid .murvc-cw-row:target{outline:3px solid var(--cc-blue);outline-offset:3px}
+        .murvc-coaches--grid.murvc-cw-js .murvc-cw-tile--more:hover{box-shadow:0 12px 28px rgba(15,42,82,.16);transform:translateY(-3px)}
+        .murvc-coaches--grid.murvc-cw-js .murvc-cw-tile--more:hover .murvc-cw-photo img{transform:scale(1.04)}
+        .murvc-coaches--grid.murvc-cw-js .murvc-cw-tile--more:hover .murvc-cw-open svg{transform:translateX(3px)}
+        @media (min-width:600px){.murvc-coaches--grid .murvc-cw-body{padding:16px 16px 18px}.murvc-coaches--grid .murvc-cw-name{font-size:18px}.murvc-coaches--grid .murvc-cw-role{font-size:15px}.murvc-coaches--grid .murvc-cw-role+.murvc-cw-role{font-size:14px}.murvc-coaches--grid .murvc-cw-row .murvc-cw-name{font-size:16px}}
+        @media (min-width:1100px){.murvc-coaches--grid .murvc-cw-body{padding:18px 20px 20px}.murvc-coaches--grid .murvc-cw-name{font-size:19px}.murvc-coaches--grid .murvc-cw-chips li{font-size:12.5px}.murvc-coaches--grid .murvc-cw-intro{font-size:14.5px}}
+        .murvc-coaches--grid .murvc-cw-row .murvc-cw-name{margin-bottom:4px}
+        .murvc-coaches--grid .murvc-cw-row .murvc-cw-role{margin-bottom:2px}
+        .murvc-coaches--grid .murvc-cw-item:has(.murvc-cw-more[open]){flex-basis:100%}
+        .murvc-coaches--grid .murvc-cw-tile:has(.murvc-cw-more[open]) .murvc-cw-intro{display:block;-webkit-line-clamp:none;line-clamp:none;overflow:visible;font-size:17px;font-weight:500;line-height:1.45;color:var(--cc-navy)}
+        @media (min-width:600px){.murvc-coaches--grid .murvc-cw-tile:has(.murvc-cw-more[open]){display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);align-items:start}.murvc-coaches--grid .murvc-cw-tile:has(.murvc-cw-more[open]) .murvc-cw-photo{margin:18px 0 18px 18px;border-radius:12px}}
+        @supports selector(::details-content){.murvc-coaches--grid:not(.murvc-cw-js) .murvc-cw-tile:target .murvc-cw-more::details-content{content-visibility:visible}.murvc-coaches--grid:not(.murvc-cw-js) .murvc-cw-item:has(.murvc-cw-tile:target){flex-basis:100%}.murvc-coaches--grid:not(.murvc-cw-js) .murvc-cw-tile:target .murvc-cw-intro{display:block;-webkit-line-clamp:none;line-clamp:none;overflow:visible;font-size:17px;font-weight:500;line-height:1.45;color:var(--cc-navy)}.murvc-coaches--grid:not(.murvc-cw-js) .murvc-cw-tile:target .murvc-cw-more>summary{display:none}}
+        @media (min-width:600px){@supports selector(::details-content){.murvc-coaches--grid:not(.murvc-cw-js) .murvc-cw-tile:target{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);align-items:start}.murvc-coaches--grid:not(.murvc-cw-js) .murvc-cw-tile:target .murvc-cw-photo{margin:18px 0 18px 18px;border-radius:12px}}}
+        @media (max-width:599px){.murvc-coaches--grid .murvc-cw-tile:has(.murvc-cw-more[open]) .murvc-cw-photo{width:calc((100% - (var(--cw-cols) - 1) * var(--cw-gap)) / var(--cw-cols));margin:16px 0 0 16px;border-radius:12px}}
+        @media (min-width:960px){body.no-sidebar .murvc-coaches--wide .murvc-cw-tile:has(.murvc-cw-more[open]){grid-template-columns:minmax(0,1fr) minmax(0,3fr)}}
+        @supports selector(::details-content){@media (max-width:599px){.murvc-coaches--grid:not(.murvc-cw-js) .murvc-cw-tile:target .murvc-cw-photo{width:calc((100% - (var(--cw-cols) - 1) * var(--cw-gap)) / var(--cw-cols));margin:16px 0 0 16px;border-radius:12px}}@media (min-width:960px){body.no-sidebar .murvc-coaches--wide:not(.murvc-cw-js) .murvc-cw-tile:target{grid-template-columns:minmax(0,1fr) minmax(0,3fr)}}}
+        .murvc-coaches--grid .murvc-cw-panel{margin:14px 0 0;font-size:15.5px;line-height:1.6;color:var(--cw-text)}
+        .murvc-coaches--grid .murvc-cw-panel p{margin:0 0 12px}
+        .murvc-coaches--grid .murvc-cw-panel .murvc-cw-label{clear:none;margin:18px 0 8px;padding:0;font-family:inherit;font-size:12px;font-weight:700;line-height:1.3;letter-spacing:.08em;text-transform:uppercase;color:var(--cc-muted)}
+        .murvc-coaches--grid .murvc-cw-highlights{margin:0 0 14px;padding:0;list-style:none}
+        .murvc-coaches--grid .murvc-cw-highlights li{position:relative;margin:0 0 8px;padding:0 0 0 22px}
+        .murvc-coaches--grid .murvc-cw-highlights li::before{content:"";position:absolute;top:.6em;left:3px;width:8px;height:8px;border-radius:2px;background:var(--cw-accent);transform:rotate(45deg)}
+        .murvc-coaches--grid .murvc-cw-panel .murvc-cw-background{margin:16px 0 0;padding:12px 0 0;border-top:1px solid var(--cc-border);font-size:14px;line-height:1.5;color:var(--cc-muted)}
+        .murvc-coaches--grid .murvc-cw-sheet{--cw-accent:var(--cc-blue);box-sizing:border-box;width:min(940px,calc(100vw - 48px));max-width:none;height:-webkit-fit-content;height:fit-content;max-height:calc(100vh - 2 * min(8vh,72px));max-height:calc(100dvh - 2 * min(8dvh,72px));margin:min(8vh,72px) auto auto;margin:min(8dvh,72px) auto auto;padding:0;border:0;border-radius:18px;overflow:hidden;background:#fff;color:var(--cw-text);box-shadow:0 30px 80px rgba(8,22,46,.4)}
+        .murvc-coaches--grid .murvc-cw-sheet.murvc-cw-red{--cw-accent:var(--cc-red)}
+        .murvc-coaches--grid .murvc-cw-sheet[open]{display:flex;flex-direction:column;animation:murvc-cw-in .22s ease-out}
+        .murvc-coaches--grid .murvc-cw-sheet::backdrop{background:rgba(8,22,46,.6);animation:murvc-cw-fade .22s ease-out}
+        @keyframes murvc-cw-in{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:none}}
+        @keyframes murvc-cw-fade{from{opacity:0}to{opacity:1}}
+        .murvc-coaches--grid .murvc-cw-sheet-scroll{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;display:grid;grid-template-columns:340px minmax(0,1fr)}
+        .murvc-coaches--grid .murvc-cw-sheet-photo{padding:28px 0 42px 28px}
+        .murvc-coaches--grid .murvc-cw-sheet-frame{position:-webkit-sticky;position:sticky;top:28px;z-index:0;isolation:isolate;container-type:inline-size}
+        .murvc-coaches--grid .murvc-cw-sheet-frame::before{content:"";position:absolute;z-index:-1;right:-14px;bottom:-14px;width:70%;height:62%;border-radius:14px;background:var(--cw-accent)}
+        .murvc-coaches--grid .murvc-cw-sheet-frame>img,.murvc-coaches--grid .murvc-cw-sheet-frame>.murvc-cw-mono{display:flex;width:100%;height:auto;max-width:none;aspect-ratio:1/1;margin:0;border-radius:14px;object-fit:cover;object-position:50% 20%}
+        .murvc-coaches--grid .murvc-cw-sheet-frame>img{display:block;background:#dfe5ee}
+        .murvc-coaches--grid .murvc-cw-sheet-text{min-width:0;padding:30px 32px 30px 34px;overflow-wrap:break-word}
+        .murvc-coaches--grid .murvc-cw-sheet-name{clear:none;margin:0 52px 12px 0;padding:0;font-family:var(--cw-title);font-size:30px;font-weight:700;line-height:1.2;letter-spacing:0;text-transform:none;color:var(--cc-navy);outline:none}
+        .murvc-coaches--grid .murvc-cw-sheet .murvc-cw-role{margin:0 0 8px;font-size:16px}
+        .murvc-coaches--grid .murvc-cw-sheet .murvc-cw-role+.murvc-cw-role{font-size:15px}
+        .murvc-coaches--grid .murvc-cw-sheet .murvc-cw-chips{margin:12px 0 0}
+        .murvc-coaches--grid .murvc-cw-sheet .murvc-cw-chips li{padding:3px 11px;background:var(--cc-bg);font-size:12.5px}
+        .murvc-coaches--grid .murvc-cw-sheet .murvc-cw-panel{margin:20px 0 0;padding:20px 0 0;border-top:1px solid var(--cc-border);font-size:16px}
+        .murvc-coaches--grid .murvc-cw-sheet .murvc-cw-intro{display:block;margin:0 0 16px;font-family:var(--cw-title);font-size:19px;font-weight:600;line-height:1.45;color:var(--cc-navy)}
+        .murvc-coaches--grid .murvc-cw-sheet .murvc-cw-highlights{padding:14px 16px 6px;border-radius:12px;background:var(--cc-bg)}
+        .murvc-coaches--grid .murvc-cw-close{position:absolute;top:14px;right:14px;z-index:2;display:flex;align-items:center;justify-content:center;width:44px;height:44px;padding:0;border:0;border-radius:50%;background:#fff;color:var(--cc-navy);box-shadow:0 2px 10px rgba(8,22,46,.22)}
+        .murvc-coaches--grid .murvc-cw-close:hover,.murvc-coaches--grid .murvc-cw-close:focus,.murvc-coaches--grid .murvc-cw-close:active{background:var(--cc-bg);color:var(--cc-navy);outline:none}
+        .murvc-coaches--grid .murvc-cw-close:focus-visible{outline:3px solid var(--cc-blue);outline-offset:2px}
+        .murvc-coaches--grid .murvc-cw-sheet-foot{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:8px;align-items:stretch;margin:26px 0 0;padding:18px 0 0;border-top:1px solid var(--cc-border)}
+        .murvc-coaches--grid .murvc-cw-step{grid-column:1;grid-row:1;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;gap:2px;min-width:0;min-height:52px;padding:8px 12px;border:1px solid var(--cc-border);border-radius:12px;background:#fff;color:var(--cc-navy);text-align:left;line-height:1.3}
+        .murvc-coaches--grid .murvc-cw-step[data-step="1"]{grid-column:3;align-items:flex-end;text-align:right}
+        .murvc-coaches--grid .murvc-cw-step[hidden]{display:none}
+        .murvc-coaches--grid .murvc-cw-step:hover,.murvc-coaches--grid .murvc-cw-step:focus,.murvc-coaches--grid .murvc-cw-step:active{border-color:var(--cc-blue);background:#f7f9fc;color:var(--cc-navy);outline:none}
+        .murvc-coaches--grid .murvc-cw-step-label{font-size:11.5px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:var(--cc-muted)}
+        .murvc-coaches--grid .murvc-cw-step-name{max-width:100%;overflow:hidden;font-family:var(--cw-title);font-size:15px;font-weight:700;text-overflow:ellipsis;white-space:nowrap}
+        .murvc-coaches--grid .murvc-cw-done{grid-column:2;grid-row:1;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:52px;padding:0 16px;border:1px solid var(--cc-navy);border-radius:12px;background:var(--cc-navy);color:#fff;font-size:15px;font-weight:600;line-height:1.2}
+        .murvc-coaches--grid .murvc-cw-done:hover,.murvc-coaches--grid .murvc-cw-done:focus,.murvc-coaches--grid .murvc-cw-done:active{border-color:var(--cc-blue);background:var(--cc-blue);color:#fff;outline:none}
+        .murvc-coaches--grid .murvc-cw-step:focus-visible,.murvc-coaches--grid .murvc-cw-done:focus-visible{outline:3px solid var(--cc-blue);outline-offset:2px}
+        @media (max-width:759px){
+            .murvc-coaches--grid .murvc-cw-sheet{width:100%;height:100%;max-width:100%;max-height:100%;margin:0;border-radius:0}
+            .murvc-coaches--grid .murvc-cw-sheet[open]{animation-name:murvc-cw-up}
+            .murvc-coaches--grid .murvc-cw-sheet-scroll{display:block}
+            .murvc-coaches--grid .murvc-cw-sheet-photo{padding:0}
+            .murvc-coaches--grid .murvc-cw-sheet-frame{position:static;isolation:auto}
+            .murvc-coaches--grid .murvc-cw-sheet-frame::before{content:none}
+            .murvc-coaches--grid .murvc-cw-sheet-frame>img{max-height:62vh;max-height:62svh;border-radius:0;border-bottom:4px solid var(--cw-accent);object-position:50% 15%}
+            .murvc-coaches--grid .murvc-cw-sheet-frame>.murvc-cw-mono{aspect-ratio:2/1;border-radius:0;font-size:18cqi}
+            .murvc-coaches--grid .murvc-cw-sheet-text{padding:20px 20px calc(24px + env(safe-area-inset-bottom,0px))}
+            .murvc-coaches--grid .murvc-cw-sheet-name{margin-right:0;font-size:25px}
+            .murvc-coaches--grid .murvc-cw-sheet .murvc-cw-intro{font-size:18px}
+            .murvc-coaches--grid .murvc-cw-close{top:12px;right:12px}
+            .murvc-coaches--grid .murvc-cw-sheet-foot{margin-top:22px}
+            .murvc-coaches--grid .murvc-cw-step{padding:8px 10px}
+            .murvc-coaches--grid .murvc-cw-step-name{font-size:14px}
+            .murvc-coaches--grid .murvc-cw-done{padding:0 14px}
+        }
+        @media (max-width:359px){.murvc-coaches--grid .murvc-cw-step-name,.murvc-coaches--grid .murvc-cw-done svg{display:none}.murvc-coaches--grid .murvc-cw-step,.murvc-coaches--grid .murvc-cw-step[data-step="1"]{align-items:center;text-align:center}.murvc-coaches--grid .murvc-cw-step-label{font-size:14px;font-weight:600;letter-spacing:0;text-transform:none;color:var(--cc-navy)}}
+        @keyframes murvc-cw-up{from{opacity:0;transform:translateY(32px)}to{opacity:1;transform:none}}
+        @media (prefers-reduced-motion:reduce){
+            .murvc-coaches--grid .murvc-cw-tile,.murvc-coaches--grid .murvc-cw-photo img,.murvc-coaches--grid .murvc-cw-open svg,.murvc-coaches--grid .murvc-cw-more>summary svg,.murvc-coaches--grid .murvc-cw-filters button{transition:none}
+            .murvc-coaches--grid.murvc-cw-js .murvc-cw-tile--more:hover,.murvc-coaches--grid.murvc-cw-js .murvc-cw-tile--more:hover .murvc-cw-photo img,.murvc-coaches--grid.murvc-cw-js .murvc-cw-tile--more:hover .murvc-cw-open svg{transform:none}
+            .murvc-coaches--grid .murvc-cw-sheet[open],.murvc-coaches--grid .murvc-cw-sheet::backdrop{animation:none}
+        }
+        @media (forced-colors:active){.murvc-coaches--grid .murvc-cw-filters button[aria-pressed=true]{border-width:3px;text-decoration:underline}.murvc-coaches--grid .murvc-cw-tile,.murvc-coaches--grid .murvc-cw-row,.murvc-coaches--grid .murvc-cw-sheet{border:2px solid CanvasText}.murvc-coaches--grid .murvc-cw-dot,.murvc-coaches--grid .murvc-cw-role+.murvc-cw-role::before{forced-color-adjust:none;background:CanvasText}.murvc-coaches--grid .murvc-cw-pick select{-webkit-appearance:auto;appearance:auto;background-image:none;padding-right:14px}}
         </style>';
     }
 
     /**
-     * The grid's filter script, once per request, after the first grid
-     * with no program: it shows the bar (where there is one), filters cards
-     * with the hidden attribute and says how many show, and pre-selects a
-     * filter named by the address's #key (Meet all our coaches links to
-     * #academy). Filters are never query arguments, which would split the
-     * page cache. A #coach-12 address (a strip card's name or Read more,
-     * 1.82.1), on load and on hashchange, opens that grid card's Read more
-     * (its details element's open property), back on All first if a filter
-     * hid it, and scrolls the card into view; it is never read as a filter
-     * key (the key pattern has no hyphen).
+     * The grid's script (2.0.3; filter_script() since 1.82.0), printed once
+     * per request after the first grid. It builds every node with
+     * createElement and textContent or moves the page's own nodes, and
+     * stores and sends nothing. For each .murvc-coaches--grid:
+     *  - The filter, when the grid has tools: shows them, keeps the buttons
+     *    (aria-pressed) and the select in step, hides each li whose
+     *    data-filters lacks the key, hides a list left empty, puts the
+     *    program's role first on each card (re-tinting it, murvc-cw-red) and
+     *    its lead coaches first (data-rank), and rewrites the count line
+     *    (10 coaches; Junior Academy: 3 coaches, after the program's dot). A
+     *    #key address (Meet all our coaches links to #academy) picks that
+     *    filter on load and on hashchange, except when the address only went
+     *    back from a #coach-<id> one, so closing a coach never undoes the
+     *    filter the visitor chose. Filters are never query arguments, which
+     *    would split the page cache.
+     *  - The sheet, where the browser has a modal dialog: one
+     *    dialog.murvc-cw-sheet (named by its h2), filled from the tile (the
+     *    photo with sizes for the sheet, the roles, chips, intro and the
+     *    details' panel), with Close (x and a button), Previous and Next
+     *    (Full tiles shown on screen, in screen order; Name only rows have no
+     *    Read more, so they are skipped). It shows each tile's
+     *    button.murvc-cw-open and hides the details (.murvc-cw-js). Opening
+     *    from a tile adds #coach-<id> to the history, so Back closes it;
+     *    Previous and Next replace it; closing goes back (then lines the
+     *    tile up again once the address has changed, as going back restores
+     *    the page's old scroll); after arriving on a link it clears the
+     *    address and stays put. Focus goes to the name, and back to the
+     *    tile's Read more on close; on arrival by link it is put back on the
+     *    name if the browser takes it away. The page does not scroll behind
+     *    it; the backdrop closes it only when pressed and released outside.
+     *  - A #coach-<id> address, on load and on hashchange, opens that coach
+     *    (back on All first if a filter hid it); without the sheet it opens
+     *    the details in place and scrolls to the tile. It is never read as a
+     *    filter key (the key pattern has no hyphen).
      */
     private static function filter_script() {
         if (!empty(self::$printed['script'])) {
@@ -857,47 +1201,329 @@ class TeamOversight_Coaches_Public {
         self::$printed['script'] = true;
         return '<script>
         (function () {
-            function init() {
-                document.querySelectorAll(".murvc-coaches--grid").forEach(function (g) {
-                    var bar = g.querySelector(".murvc-coach-filters");
-                    if (!bar || bar.getAttribute("data-ready")) { return; }
-                    bar.setAttribute("data-ready", "1");
-                    bar.hidden = false;
-                    var cards = g.querySelectorAll(".murvc-coach-card"), count = g.querySelector(".murvc-coach-count");
-                    function pick(k) {
-                        var n = 0;
-                        bar.querySelectorAll("button[data-filter]").forEach(function (b) { b.setAttribute("aria-pressed", b.getAttribute("data-filter") === k ? "true" : "false"); });
-                        cards.forEach(function (c) {
-                            var on = k === "all" || (" " + c.getAttribute("data-filters") + " ").indexOf(" " + k + " ") > -1;
-                            c.hidden = !on;
-                            if (on) { n++; }
-                        });
-                        if (count) { count.textContent = "Showing " + n + (n === 1 ? " coach" : " coaches"); }
-                    }
-                    bar.addEventListener("click", function (e) {
-                        var b = e.target.closest("button[data-filter]");
-                        if (b) { pick(b.getAttribute("data-filter")); }
-                    });
-                    var h = location.hash.slice(1);
-                    if (/^[a-z0-9_]{1,30}$/.test(h) && bar.querySelector("button[data-filter=\"" + h + "\"]")) { pick(h); }
+            "use strict";
+            var HASH = /^#coach-(\d+)$/, KEY = /^[a-z0-9_]{1,30}$/, SHEET_SIZES = "(min-width: 760px) 312px, 100vw", walls = [], doc = document;
+            var canSheet = typeof window.HTMLDialogElement === "function" && typeof doc.createElement("dialog").showModal === "function";
+            function each(list, fn) { Array.prototype.forEach.call(list, fn); }
+            function slice(list) { return Array.prototype.slice.call(list); }
+            function make(tag, cls, text) {
+                var n = doc.createElement(tag);
+                if (cls) { n.className = cls; }
+                if (text) { n.textContent = text; }
+                return n;
+            }
+            function icon(d) {
+                var ns = "http://www.w3.org/2000/svg", s = doc.createElementNS(ns, "svg"), p = doc.createElementNS(ns, "path");
+                s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("width", "20"); s.setAttribute("height", "20");
+                s.setAttribute("aria-hidden", "true"); s.setAttribute("focusable", "false");
+                p.setAttribute("d", d); p.setAttribute("fill", "none"); p.setAttribute("stroke", "currentColor");
+                p.setAttribute("stroke-width", "2.2"); p.setAttribute("stroke-linecap", "round");
+                s.appendChild(p);
+                return s;
+            }
+            function card(li) { return li.firstElementChild; }
+            function nameOf(li) { var h = li.querySelector(".murvc-cw-name"); return h ? h.textContent : ""; }
+            // Absolute addresses, so a <base> element can never point the history at another site.
+            function here(hash) { return location.href.split("#")[0] + (hash || ""); }
+            function remember(state, hash, push) {
+                try { history[push ? "pushState" : "replaceState"](state, "", here(hash)); return true; } catch (e) { return false; }
+            }
+            // Was this address (the oldURL of a hashchange event) a #coach-<id> one?
+            function coachUrl(url) { return HASH.test("#" + (String(url || "").split("#")[1] || "")); }
+            function rankOn(li, k) {
+                var rank = 3;
+                li.murvcRoles.forEach(function (r) { if (r.getAttribute("data-program") === k) { rank = parseInt(r.getAttribute("data-rank"), 10) || 0; } });
+                return rank;
+            }
+
+            function setup(root, index) {
+                if (root.getAttribute("data-ready")) { return; }
+                root.setAttribute("data-ready", "1");
+                var w = { root: root, index: index, items: slice(root.querySelectorAll(".murvc-cw-item")), pick: function () {}, has: function () { return false; } };
+                w.items.forEach(function (li, i) {
+                    li.murvcIndex = i;
+                    li.murvcRoles = slice(li.querySelectorAll(".murvc-cw-roles > .murvc-cw-role"));
                 });
-                openCoach();
+                filters(w);
+                if (canSheet) { sheet(w); }
+                walls.push(w);
             }
-            function openCoach() {
-                var m = /^#coach-(\d+)$/.exec(location.hash);
-                if (!m) { return; }
-                var card = document.getElementById("coach-" + m[1]);
-                if (!card || !card.matches(".murvc-coaches--grid .murvc-coach-card")) { return; }
-                if (card.hidden) {
-                    var g = card.closest(".murvc-coaches--grid"), all = g ? g.querySelector(".murvc-coach-filters button[data-filter=\"all\"]") : null;
-                    if (all) { all.click(); }
+
+            // The program filter: buttons from 700px, the same choice as a native select below that (kept in step), the
+            // count line, and on each card the chosen program role first; the program lead coaches come first too.
+            function filters(w) {
+                var root = w.root, tools = root.querySelector(".murvc-cw-tools"), bar = root.querySelector(".murvc-cw-filters"),
+                    select = root.querySelector(".murvc-cw-pick select"), count = root.querySelector(".murvc-cw-count"),
+                    lists = slice(root.querySelectorAll(".murvc-cw-grid, .murvc-cw-names"));
+                if (!tools || !bar) { return; }
+                var buttons = slice(bar.querySelectorAll("button[data-filter]"));
+                function button(k) { return buttons.filter(function (b) { return b.getAttribute("data-filter") === k; })[0] || null; }
+                tools.hidden = false;
+                w.has = function (k) { return !!button(k); };
+                w.pick = function (k) {
+                    var chosen = button(k), n = 0;
+                    if (!chosen) { return; }
+                    buttons.forEach(function (b) { b.setAttribute("aria-pressed", b === chosen ? "true" : "false"); });
+                    if (select && select.value !== k) { select.value = k; }
+                    w.items.forEach(function (li) {
+                        var on = k === "all" || (" " + li.getAttribute("data-filters") + " ").indexOf(" " + k + " ") > -1, roles = li.murvcRoles, lead = roles[0];
+                        li.hidden = !on;
+                        if (on) { n++; }
+                        li.murvcRank = k === "all" ? 0 : rankOn(li, k);
+                        if (roles.length > 1) {
+                            roles.forEach(function (r) { if (k !== "all" && lead === roles[0] && r.getAttribute("data-program") === k) { lead = r; } });
+                            roles.forEach(function (r) { r.parentNode.appendChild(r); });
+                            lead.parentNode.insertBefore(lead, lead.parentNode.firstChild);
+                            card(li).classList.toggle("murvc-cw-red", lead.classList.contains("murvc-cw-role--red"));
+                        }
+                    });
+                    lists.forEach(function (ul) {
+                        var kids = w.items.filter(function (li) { return li.parentNode === ul; });
+                        kids.sort(function (a, b) { return (a.murvcRank - b.murvcRank) || (a.murvcIndex - b.murvcIndex); });
+                        kids.forEach(function (li) { ul.appendChild(li); });
+                        ul.hidden = !kids.some(function (li) { return !li.hidden; });
+                    });
+                    if (count) {
+                        var words = n + (n === 1 ? " coach" : " coaches"), dot = chosen.querySelector(".murvc-cw-dot");
+                        count.textContent = "";
+                        if (k === "all") {
+                            count.textContent = words;
+                        } else {
+                            if (dot) { count.appendChild(dot.cloneNode(true)); }
+                            count.appendChild(make("strong", "", chosen.textContent.replace(/^\s+|\s+$/g, "")));
+                            count.appendChild(doc.createTextNode(": " + words));
+                        }
+                    }
+                };
+                bar.addEventListener("click", function (e) {
+                    var b = e.target.closest("button[data-filter]");
+                    if (b) { w.pick(b.getAttribute("data-filter")); }
+                });
+                if (select) { select.addEventListener("change", function () { w.pick(select.value); }); }
+                var h = location.hash.slice(1);
+                if (KEY.test(h) && button(h)) { w.pick(h); }
+            }
+
+            // The sheet: one native modal dialog per grid (focus moves in and stays, Esc closes), filled from the card.
+            function sheet(w) {
+                var dlg = make("dialog", "murvc-cw-sheet"), x = make("button", "murvc-cw-close"), scroll = make("div", "murvc-cw-sheet-scroll"),
+                    photo = make("div", "murvc-cw-sheet-photo"), frame = make("div", "murvc-cw-sheet-frame"), text = make("div", "murvc-cw-sheet-text"),
+                    name = make("h2", "murvc-cw-sheet-name"), body = make("div", "murvc-cw-sheet-body"), foot = make("div", "murvc-cw-sheet-foot"),
+                    done = make("button", "murvc-cw-done"), steps = [], saved = null, downOutside = false, pending = null, pendingTimer = 0;
+                x.type = "button";
+                x.appendChild(icon("M6 6l12 12M18 6 6 18"));
+                x.appendChild(make("span", "murvc-cw-sr", "Close"));
+                done.type = "button";
+                done.appendChild(icon("M7 7l10 10M17 7 7 17"));
+                done.appendChild(doc.createTextNode("Close"));
+                name.id = "murvc-cw-sheet-name-" + w.index;
+                name.tabIndex = -1;
+                dlg.setAttribute("aria-labelledby", name.id);
+                [-1, 1].forEach(function (d) {
+                    var b = make("button", "murvc-cw-step");
+                    b.type = "button";
+                    b.setAttribute("data-step", String(d));
+                    b.appendChild(make("span", "murvc-cw-step-label", d < 0 ? "Previous" : "Next"));
+                    b.appendChild(make("span", "murvc-cw-step-name"));
+                    b.addEventListener("click", function () { w.step(d); });
+                    steps.push(b);
+                });
+                foot.appendChild(steps[0]); foot.appendChild(done); foot.appendChild(steps[1]);
+                photo.appendChild(frame);
+                text.appendChild(name); text.appendChild(body); text.appendChild(foot);
+                scroll.appendChild(photo); scroll.appendChild(text);
+                dlg.appendChild(x); dlg.appendChild(scroll);
+                w.root.appendChild(dlg);
+                w.root.classList.add("murvc-cw-js");
+                each(w.root.querySelectorAll(".murvc-cw-open"), function (b) { b.hidden = false; });
+                w.dlg = dlg; w.current = null; w.pushed = false; w.quiet = false;
+
+                function shown() { return w.items.filter(function (li) { return !li.hidden && li.querySelector(".murvc-cw-open"); }).sort(function (a, b) { return a.compareDocumentPosition(b) & 4 ? -1 : 1; }); }
+                function lock(on) {
+                    var s = doc.documentElement.style;
+                    if (on && !saved) {
+                        saved = [s.overflow, s.scrollbarGutter];
+                        if (window.innerWidth > doc.documentElement.clientWidth) { s.scrollbarGutter = "stable"; }
+                        s.overflow = "hidden";
+                    } else if (!on && saved) {
+                        s.overflow = saved[0]; s.scrollbarGutter = saved[1]; saved = null;
+                    }
                 }
-                var more = card.querySelector("details.murvc-coach-more");
-                if (more) { more.open = true; }
-                card.scrollIntoView();
+                function fill(li) {
+                    var tile = card(li), img = tile.querySelector(".murvc-cw-photo img"), mono = tile.querySelector(".murvc-cw-mono"),
+                        intro = tile.querySelector(".murvc-cw-intro"), panel = tile.querySelector(".murvc-cw-panel"), list = shown(), i = list.indexOf(li);
+                    w.current = li;
+                    frame.textContent = "";
+                    if (img) {
+                        var c = img.cloneNode(false);
+                        c.removeAttribute("class"); c.removeAttribute("loading"); c.removeAttribute("fetchpriority");
+                        c.setAttribute("sizes", SHEET_SIZES);
+                        frame.appendChild(c);
+                    } else if (mono) {
+                        frame.appendChild(mono.cloneNode(true));
+                    }
+                    name.textContent = nameOf(li);
+                    body.textContent = "";
+                    [".murvc-cw-roles", ".murvc-cw-chips"].forEach(function (s) {
+                        var n = tile.querySelector(s);
+                        if (n) { body.appendChild(n.cloneNode(true)); }
+                    });
+                    if (intro || panel) {
+                        var p = make("div", "murvc-cw-panel");
+                        if (intro) { p.appendChild(intro.cloneNode(true)); }
+                        if (panel) { each(panel.childNodes, function (n) { p.appendChild(n.cloneNode(true)); }); }
+                        body.appendChild(p);
+                    }
+                    dlg.classList.toggle("murvc-cw-red", tile.classList.contains("murvc-cw-red"));
+                    steps[1].hidden = list.length < 2 || i < 0;
+                    steps[0].hidden = list.length < 3 || i < 0;
+                    if (!steps[1].hidden) {
+                        steps[0].lastChild.textContent = nameOf(list[(i - 1 + list.length) % list.length]);
+                        steps[1].lastChild.textContent = nameOf(list[(i + 1) % list.length]);
+                    }
+                }
+                // Focus back on the coach Read more, with the tile in view.
+                function lineUp(li) {
+                    var b = li && li.querySelector(".murvc-cw-open");
+                    if (b && !li.hidden) {
+                        b.focus({ preventScroll: true });
+                        card(li).scrollIntoView({ block: "nearest" });
+                    }
+                }
+                w.show = function (li, push) {
+                    if (!li || !li.querySelector(".murvc-cw-open")) { return false; }
+                    if (li.hidden) { w.pick("all"); }
+                    fill(li);
+                    if (!dlg.open) { lock(true); dlg.showModal(); }
+                    scroll.scrollTop = 0;
+                    name.focus({ preventScroll: true });
+                    if (push && location.hash !== "#" + card(li).id) { w.pushed = remember({ murvcCoach: card(li).id }, "#" + card(li).id, true); }
+                    return true;
+                };
+                w.step = function (d) {
+                    var list = shown(), i = list.indexOf(w.current);
+                    if (list.length < 2 || i < 0) { return; }
+                    var li = list[(i + d + list.length) % list.length];
+                    fill(li);
+                    scroll.scrollTop = 0;
+                    name.focus({ preventScroll: true });
+                    if (HASH.test(location.hash)) { remember(w.pushed ? { murvcCoach: card(li).id } : history.state, "#" + card(li).id, false); }
+                };
+                // Arriving by a #coach-<id> address: the browser applies the address to the tile just after the sheet has
+                // opened, which takes focus off the name and leaves it on the page. Put it back (when the page has loaded,
+                // and whenever focus drops to the page) until the visitor presses a key or the pointer, or the sheet closes.
+                w.arm = function () {
+                    var armed = true;
+                    function home() {
+                        if (armed && dlg.open && !dlg.contains(doc.activeElement)) { name.focus({ preventScroll: true }); }
+                    }
+                    function lost(e) { if (!e.relatedTarget) { setTimeout(home, 0); } }
+                    function off() {
+                        armed = false;
+                        dlg.removeEventListener("focusout", lost);
+                        doc.removeEventListener("pointerdown", off, true);
+                        doc.removeEventListener("keydown", off, true);
+                        dlg.removeEventListener("close", off);
+                        window.removeEventListener("load", home);
+                    }
+                    dlg.addEventListener("focusout", lost);
+                    doc.addEventListener("pointerdown", off, true);
+                    doc.addEventListener("keydown", off, true);
+                    dlg.addEventListener("close", off);
+                    if (doc.readyState !== "complete") { window.addEventListener("load", home); }
+                };
+                // After Previous or Next, going back puts the page where it was when the sheet opened, which can be far
+                // from this coach: the tile is lined up again once the address has changed back (sync() calls this),
+                // or after a moment if that never comes.
+                w.settled = function () {
+                    var li = pending;
+                    if (!li) { return; }
+                    pending = null;
+                    clearTimeout(pendingTimer);
+                    if (!li.hidden && doc.activeElement === li.querySelector(".murvc-cw-open")) {
+                        card(li).scrollIntoView({ block: "nearest" });
+                        if (window.requestAnimationFrame) { window.requestAnimationFrame(function () { card(li).scrollIntoView({ block: "nearest" }); }); }
+                    }
+                };
+                w.root.addEventListener("click", function (e) {
+                    var b = e.target.closest(".murvc-cw-open");
+                    if (b) { w.show(b.closest(".murvc-cw-item"), true); }
+                });
+                x.addEventListener("click", function () { dlg.close(); });
+                done.addEventListener("click", function () { dlg.close(); });
+                // The backdrop closes the sheet only when the press and the release are both outside it, so a text
+                // selection dragged out of the sheet never closes it.
+                function outside(e) {
+                    if (e.target !== dlg) { return false; }
+                    var r = dlg.getBoundingClientRect();
+                    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+                }
+                dlg.addEventListener("pointerdown", function (e) { downOutside = outside(e); });
+                dlg.addEventListener("click", function (e) {
+                    if (downOutside && outside(e)) { dlg.close(); }
+                    downOutside = false;
+                });
+                dlg.addEventListener("close", function () {
+                    var li = w.current;
+                    lock(false);
+                    lineUp(li);
+                    if (w.quiet) { w.quiet = false; w.pushed = false; return; }
+                    if (w.pushed) {
+                        w.pushed = false;
+                        pending = li;
+                        clearTimeout(pendingTimer);
+                        pendingTimer = setTimeout(w.settled, 600);
+                        history.back();
+                        return;
+                    }
+                    if (HASH.test(location.hash)) { remember(history.state, "", false); }
+                });
             }
-            window.addEventListener("hashchange", openCoach);
-            if (document.readyState === "loading") { document.addEventListener("DOMContentLoaded", init); } else { init(); }
+
+            // A #coach-<id> address (a strip card link, Back or Forward) opens that coach; a program key (#academy) picks
+            // that program, unless the address is only going back from a coach (closing the sheet), which keeps the
+            // filter the visitor chose; any other address closes the sheet.
+            function sync(e) {
+                walls.forEach(function (w) { if (w.settled) { w.settled(); } });
+                var m = HASH.exec(location.hash), key = location.hash.slice(1), el = m ? doc.getElementById("coach-" + m[1]) : null, li = el ? el.closest(".murvc-cw-item") : null, owner = null;
+                walls.forEach(function (w) { if (li && w.root.contains(li)) { owner = w; } });
+                walls.forEach(function (w) { if (w !== owner && w.dlg && w.dlg.open) { w.quiet = true; w.dlg.close(); } });
+                if (!owner) {
+                    if (e && !m && KEY.test(key) && !coachUrl(e.oldURL)) { walls.forEach(function (w) { if (w.has(key)) { w.pick(key); } }); }
+                    return false;
+                }
+                if (li.hidden) { owner.pick("all"); }
+                if (owner.show && owner.show(li, false)) {
+                    // Reached by a link on this page or by Forward: the browser added the entry, so closing goes back to it.
+                    if (e && e.oldURL) { owner.pushed = !coachUrl(e.oldURL); }
+                    if (!e) { owner.arm(); }
+                    return true;
+                }
+                var more = el.querySelector("details.murvc-cw-more");
+                if (more) { more.open = true; }
+                el.scrollIntoView();
+                return false;
+            }
+            // Arriving at #coach-<id> without the sheet: once fonts and photos have settled, line the coach up again,
+            // unless the visitor has started scrolling or typing.
+            function settle() {
+                if (!HASH.test(location.hash)) { return; }
+                var moved = false, stop = function () { moved = true; };
+                ["wheel", "touchstart", "keydown", "mousedown"].forEach(function (t) { window.addEventListener(t, stop, { once: true, passive: true }); });
+                function again() {
+                    var m = HASH.exec(location.hash), el = m ? doc.getElementById("coach-" + m[1]) : null;
+                    if (moved || !el || !el.closest(".murvc-cw-item") || walls.some(function (w) { return w.dlg && w.dlg.open; })) { return; }
+                    el.scrollIntoView();
+                }
+                window.addEventListener("load", again);
+                if (doc.fonts && doc.fonts.ready) { doc.fonts.ready.then(again); }
+            }
+            function init() {
+                each(doc.querySelectorAll(".murvc-coaches--grid"), setup);
+                if (!sync()) { settle(); }
+            }
+            window.addEventListener("hashchange", sync);
+            if (doc.readyState === "loading") { doc.addEventListener("DOMContentLoaded", init); } else { init(); }
         })();
         </script>';
     }
