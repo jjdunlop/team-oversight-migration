@@ -96,6 +96,9 @@ class TeamOversight_Log {
                 // 2.0.0: an account's email changed and the club's records followed it (how it was changed and how
                 // many records; never an address), or could not yet (the daily check finishes it).
                 'email_change' => 'Account email changed',
+                // 2.0.5: a member's extra addresses for copies of club emails: added, removed, stopped by the
+                // address, allowed again, the heads-up, a copy that wasn't delivered (masked addresses only).
+                'email_copies' => 'Club email copies',
             ),
         );
 

@@ -145,6 +145,12 @@ class TeamOversight_Mailouts_Admin {
         return number_format($n) . ' ' . ($n === 1 ? 'person' : 'people');
     }
 
+    /** A recipient row's name as listed: the name, or "copy of NAME" on a copy to an extra address (2.0.5). */
+    private static function row_name_words($r) {
+        $name = TeamOversight_Email::decode((string) $r->name);
+        return !empty($r->copy_of) ? 'copy of ' . $name : $name;
+    }
+
     private static function d($mysql) {
         $ts = $mysql ? strtotime((string) $mysql) : false;
         return $ts ? date('j M Y', $ts) : '';
@@ -438,7 +444,7 @@ class TeamOversight_Mailouts_Admin {
                 return $done(false, 'Nothing was sent.', $to, array('lines' => $r['errors']));
             }
             $live = class_exists('TeamOversight_Offers') && TeamOversight_Offers::emails_live();
-            return $done(true, 'Sending to ' . self::people($r['total']) . ' has started.'
+            return $done(true, 'Sending to ' . self::people($r['total']) . (!empty($r['copies']) ? ', and ' . TeamOversight_Mailouts::copies_words($r['copies']) . ',' : '') . ' has started.'
                 . ($live ? ' The first emails go within a few minutes.' : ' Emails are held on this copy of the site, so nothing will go until it is the live site and offer emails are allowed.'), $view);
         }
 
@@ -583,7 +589,7 @@ class TeamOversight_Mailouts_Admin {
             $header = array('Name', 'Email', 'Groups', 'Status');
             foreach (TeamOversight_Mailouts::recipients($id) as $r) {
                 $rows[] = array(
-                    TeamOversight_Email::decode((string) $r->name),
+                    self::row_name_words($r),
                     (string) $r->email,
                     self::groups_words((string) $r->group_keys),
                     TeamOversight_Mailouts::status_words($r),
@@ -1295,9 +1301,11 @@ class TeamOversight_Mailouts_Admin {
             return;
         }
         $total = intval($resolved['total']);
-        $estimate = TeamOversight_Mailouts::queue_estimate($total);
+        // 2.0.5: copies to members' extra addresses, shown apart (the confirm compares people only).
+        $copies = count(TeamOversight_Mailouts::copy_people(array_values($resolved['people'])));
+        $estimate = TeamOversight_Mailouts::queue_estimate($total + $copies);
         echo '<div class="mo-section">';
-        echo '<p class="mo-total">Send "' . self::h($row->subject) . '" to ' . esc_html(self::people($total)) . '? At up to ' . number_format(TeamOversight_Mailouts::HOUR_CAP)
+        echo '<p class="mo-total">Send "' . self::h($row->subject) . '" to ' . esc_html(self::people($total) . ($copies > 0 ? ', and ' . TeamOversight_Mailouts::copies_words($copies) : '')) . '? At up to ' . number_format(TeamOversight_Mailouts::HOUR_CAP)
             . ' an hour it should finish around ' . esc_html(self::when_words($estimate['at'])) . ' (later if the site is quiet overnight). You can pause it or cancel the rest.</p>';
         if ($estimate['ahead'] > 0) {
             echo '<p>It goes after the ' . esc_html(number_format($estimate['ahead'])) . ' ' . ($estimate['ahead'] === 1 ? 'email' : 'emails') . ' still waiting in mailouts already sending.</p>';
@@ -1332,7 +1340,9 @@ class TeamOversight_Mailouts_Admin {
             }
         }
 
-        $total = intval($row->total);
+        // 2.0.5: the people total, plus the copies to extra addresses (their own rows).
+        $people = intval($row->total);
+        $total = $people + $c['copies'];
         $done_n = $c['sent'];
         $pct = $total > 0 ? min(100, (int) round($done_n * 100 / $total)) : 0;
         $parts = array(
@@ -1345,6 +1355,7 @@ class TeamOversight_Mailouts_Admin {
             $parts[] = 'Cancelled ' . number_format($c['cancelled']);
         }
         echo '<div class="mo-section"><h2>Progress</h2><p class="mo-total">' . implode(' &middot; ', array_map('esc_html', $parts)) . '</p>'
+            . ($c['copies'] > 0 ? '<p>' . esc_html(self::people($people) . ', and ' . TeamOversight_Mailouts::copies_words($c['copies']) . ' (' . number_format($c['copies_sent']) . ' sent).') . '</p>' : '')
             . '<div class="mo-bar" role="progressbar" aria-label="Sent" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' . $pct . '"><span style="width:' . $pct . '%"></span></div>';
         if ($row->state === 'sending' && $c['waiting'] > 0) {
             $estimate = TeamOversight_Mailouts::queue_estimate($c['waiting'], $id);
@@ -1370,7 +1381,8 @@ class TeamOversight_Mailouts_Admin {
 
         echo '<div class="mo-section"><h2>Who it went to</h2><p>' . esc_html((string) $row->audience_words !== '' ? (string) $row->audience_words : TeamOversight_Mailouts::audience_words(TeamOversight_Mailouts::audience_of($row))) . '</p>';
         if ($c['skipped_reasons']) {
-            $words = array('unsubscribed' => 'unsubscribed from club news', 'no_email' => 'no valid email address', 'no_account' => 'account gone', 'duplicate' => 'merged into an account already on the list');
+            $words = array('unsubscribed' => 'unsubscribed from club news', 'no_email' => 'no valid email address', 'no_account' => 'account gone', 'duplicate' => 'merged into an account already on the list or an address that already got it',
+                'copy_removed' => 'a copy address no longer on the account', 'copy_account' => 'a copy address with its own account');
             $lines = array();
             foreach ($c['skipped_reasons'] as $reason => $n) {
                 $lines[] = number_format($n) . ' ' . (isset($words[$reason]) ? $words[$reason] : $reason);
@@ -1395,8 +1407,8 @@ class TeamOversight_Mailouts_Admin {
         foreach ($rows as $r) {
             $uid = intval($r->user_id);
             $name = $uid > 0 && class_exists('TeamOversight_Member_Lookup')
-                ? '<a href="' . esc_url(TeamOversight_Member_Lookup::profile_url($uid)) . '">' . self::h($r->name) . '</a>'
-                : self::h($r->name);
+                ? '<a href="' . esc_url(TeamOversight_Member_Lookup::profile_url($uid)) . '">' . esc_html(self::row_name_words($r)) . '</a>'
+                : esc_html(self::row_name_words($r));
             echo '<tr><td>' . $name . '</td><td>' . esc_html((string) $r->email) . '</td><td>' . esc_html(self::groups_words((string) $r->group_keys)) . '</td>'
                 . '<td>' . esc_html(TeamOversight_Mailouts::status_words($r)) . '</td></tr>';
         }

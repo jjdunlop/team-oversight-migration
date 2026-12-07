@@ -1910,6 +1910,8 @@ class TeamOversight_Offer_Emails {
             if (!empty($cc)) {
                 $headers[] = 'Cc: ' . implode(', ', $cc);
             }
+            // 2.0.5: the player's extra addresses get copies, each its own email with no Cc (TeamOversight_Email_Copies).
+            $headers[] = TeamOversight_Email_Copies::member_header();
         } else {
             $to = self::clean_addresses($contacts['all_emails']);
             if (empty($to)) {
@@ -2008,6 +2010,8 @@ class TeamOversight_Offer_Emails {
         if (!empty($cc)) {
             $headers[] = 'Cc: ' . implode(', ', $cc);
         }
+        // 2.0.5: the player's extra addresses get copies, each its own email with no Cc (TeamOversight_Email_Copies).
+        $headers[] = TeamOversight_Email_Copies::member_header();
         $name = (string) $user->display_name;
         $facts = array_merge(self::blank_facts(), array(
             'name' => $name,

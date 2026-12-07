@@ -57,6 +57,12 @@ class TeamOversight_Email {
     const MARKER_HEADER = 'X-MURVC-Email: club-template';
 
     /**
+     * Where a copy's note goes (2.0.5): an HTML comment layout() prints just
+     * inside the white card, above the heading. Invisible when unused.
+     */
+    const COPY_NOTE_MARK = '<!--murvc-copy-note-->';
+
+    /**
      * A block token on a line of its own: {fees}, {details}, {button} or
      * {button:Label}, and (1.76.0, the offer emails) {offer}, {terms},
      * {next_steps} and {extras} (the one extra training / extra games line).
@@ -100,7 +106,8 @@ class TeamOversight_Email {
      *            page, offered after the why line in the footer. '' (the
      *            default) = none.
      * With neither image nor unsubscribe_url the email is byte for byte what
-     * it was before 1.97.0 (test-mailouts.php checks it).
+     * it was before 1.97.0 apart from COPY_NOTE_MARK, the HTML comment 2.0.5
+     * prints above the heading (test-mailouts.php checks it).
      */
     public static function render($args) {
         $args = wp_parse_args($args, array(
@@ -446,9 +453,34 @@ class TeamOversight_Email {
      * plain-text mail into one run-on paragraph. The hook from
      * prepare_mailer(), removed whatever happens, adds the plain-text
      * version and the logo to this message.
+     *
+     * 2.0.5 (club request, 7 Dec 2026): a sender that adds the header
+     * X-MURVC-Copies: member asks for copies. The header is always taken
+     * out; after the email itself, each extra address on the account of
+     * each To address gets its own copy (TeamOversight_Email_Copies::
+     * send_copies()), whether or not the email itself went. Copies never
+     * change what this returns.
      */
     public static function send($to, $subject, $email, $headers = array()) {
-        $headers = array_values(array_filter((array) $headers, function ($header) {
+        $headers = (array) $headers;
+        $copies = false;
+        if (class_exists('TeamOversight_Email_Copies')) {
+            $copies = TeamOversight_Email_Copies::wants_copies($headers);
+            $headers = TeamOversight_Email_Copies::strip_header($headers);
+        }
+        try {
+            $sent = self::send_one($to, $subject, $email, $headers);
+        } finally {
+            if ($copies) {
+                TeamOversight_Email_Copies::send_copies($to, (string) $subject, (array) $email, $headers);
+            }
+        }
+        return $sent;
+    }
+
+    /** One message through wp_mail() (send()'s body before 2.0.5). */
+    private static function send_one($to, $subject, $email, array $headers) {
+        $headers = array_values(array_filter($headers, function ($header) {
             return stripos((string) $header, 'Content-Type:') !== 0;
         }));
         $headers[] = 'Content-Type: text/html; charset=UTF-8';
@@ -462,6 +494,35 @@ class TeamOversight_Email {
             $detach();
         }
         return (bool) $sent;
+    }
+
+    /**
+     * A built email as a copy to an extra address (2.0.5): the note "A copy
+     * for you: NAME's club account lists this address. Stop these copies"
+     * in small muted text at the top of the white card (at COPY_NOTE_MARK,
+     * which layout() always prints; right after <body> for an email built
+     * some other way), and as the first paragraph of the text version. The
+     * id stays, so prepare_mailer() still finds the message.
+     */
+    public static function with_copy_note(array $email, $full_name, $stop_url) {
+        $name = trim(preg_replace('/\s+/u', ' ', self::decode((string) $full_name)));
+        $words = 'A copy for you: ' . $name . '\'s club account lists this address.';
+        $link = esc_url((string) $stop_url);
+        $note = self::paragraph(esc_html($words) . ($link !== '' ? ' <a href="' . $link . '" style="color:' . self::MUTED . ';text-decoration:underline;">Stop these copies</a>' : ''), 13, self::MUTED, '0 0 14px');
+        $html = isset($email['html']) ? (string) $email['html'] : '';
+        $at = strpos($html, self::COPY_NOTE_MARK);
+        if ($at !== false) {
+            $html = substr_replace($html, $note, $at, strlen(self::COPY_NOTE_MARK));
+        } elseif (preg_match('/<body\b[^>]*>/i', $html, $m, PREG_OFFSET_CAPTURE)) {
+            $end = $m[0][1] + strlen($m[0][0]);
+            $html = substr($html, 0, $end) . "\n" . $note . substr($html, $end);
+        } else {
+            $html = $note . $html;
+        }
+        $out = $email;
+        $out['html'] = $html;
+        $out['text'] = $words . ((string) $stop_url !== '' ? ' Stop these copies: ' . $stop_url : '') . "\n\n" . (isset($email['text']) ? (string) $email['text'] : '');
+        return $out;
     }
 
     /**
@@ -583,7 +644,7 @@ class TeamOversight_Email {
     </tr></table>
   </td></tr>
   <tr><td class="murvc-pad" style="padding:28px 32px 12px;">
-    ' . $program_html . '
+    ' . self::COPY_NOTE_MARK . $program_html . '
     <h1 class="murvc-h1" style="margin:0 0 18px;font-family:' . $f . ';font-size:25px;line-height:1.25;font-weight:800;color:' . self::NAVY . ';">' . $title . '</h1>
 ' . $image_html . $body_html . '
   </td></tr>

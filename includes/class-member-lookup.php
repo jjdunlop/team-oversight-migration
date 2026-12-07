@@ -48,6 +48,9 @@ class TeamOversight_Member_Lookup {
     const NEWS_ACTION = 'murvc_news_admin';
     const NEWS_FLASH_PREFIX = 'murvc_lookup_news_flash_';
 
+    /** 2.0.5: the Club email copies box's Allow again button (admin-post; its notice uses NEWS_FLASH_PREFIX). */
+    const COPIES_ACTION = 'murvc_copies_admin';
+
     /**
      * 2.0.0: the Profile card's Change email (admin-post). The nonce is
      * EMAIL_ACTION . '_' . user id; the flash is EMAIL_FLASH_PREFIX . the
@@ -73,6 +76,104 @@ class TeamOversight_Member_Lookup {
         self::$hooks_registered = true;
         add_action('admin_post_' . self::NEWS_ACTION, array(__CLASS__, 'handle_news_admin'));
         add_action('admin_post_' . self::EMAIL_ACTION, array(__CLASS__, 'handle_email_change'));
+        add_action('admin_post_' . self::COPIES_ACTION, array(__CLASS__, 'handle_copies_admin'));
+    }
+
+    /** admin-post murvc_copies_admin: Allow again for one stopped address, then back to the person's page. */
+    public static function handle_copies_admin() {
+        if (!current_user_can('manage_options')) {
+            wp_die(esc_html('Only administrators can do this.'), '', array('response' => 403));
+        }
+        $out = self::process_copies_admin($_POST, get_current_user_id());
+        wp_safe_redirect($out['redirect']);
+        exit;
+    }
+
+    /**
+     * Allow again, without the redirect (the tests call it). $post: the
+     * slashed request (user, address, _wpnonce for murvc_copies_admin_<user
+     * id>). Administrators only. Leaves a notice for the person's page.
+     * Returns array(ok, message, redirect, refused ('' or cap, nonce,
+     * missing, address)).
+     */
+    public static function process_copies_admin($post, $actor_id) {
+        $p = is_array($post) ? wp_unslash($post) : array();
+        $actor_id = intval($actor_id);
+        $user_id = isset($p['user']) && is_scalar($p['user']) ? absint($p['user']) : 0;
+        $address = isset($p['address']) && is_string($p['address']) ? strtolower(trim($p['address'])) : '';
+        $out = array('ok' => false, 'message' => '', 'redirect' => $user_id > 0 ? self::profile_url($user_id) . '#email-copies' : admin_url('admin.php?page=club-membership-lookup'), 'refused' => '');
+        if ($actor_id <= 0 || !user_can($actor_id, 'manage_options')) {
+            $out['message'] = 'Only administrators can do this.';
+            $out['refused'] = 'cap';
+            return $out;
+        }
+        $finish = function ($ok, $message, $refused = '') use (&$out, $actor_id) {
+            $out['ok'] = $ok;
+            $out['message'] = $message;
+            $out['refused'] = $refused;
+            set_transient(self::NEWS_FLASH_PREFIX . $actor_id, array($ok ? 'success' : 'error', $message), 5 * MINUTE_IN_SECONDS);
+            return $out;
+        };
+        $nonce = isset($p['_wpnonce']) && is_string($p['_wpnonce']) ? $p['_wpnonce'] : '';
+        if ($user_id <= 0 || $nonce === '' || !wp_verify_nonce($nonce, self::COPIES_ACTION . '_' . $user_id)) {
+            return $finish(false, 'This page has expired, so nothing was changed. Reload it and try again.', 'nonce');
+        }
+        if (!class_exists('TeamOversight_Email_Copies') || !get_userdata($user_id)) {
+            return $finish(false, 'No account with that ID — it may have been deleted.', 'missing');
+        }
+        if ($address === '' || !in_array($address, TeamOversight_Email_Copies::stopped($user_id), true)) {
+            return $finish(false, 'That address isn\'t on this account\'s stopped list any more, so nothing was changed.', 'address');
+        }
+        TeamOversight_Email_Copies::allow_again($user_id, $address, $actor_id);
+        return $finish(true, $address . ' can get copies again once the member adds it back on their profile.');
+    }
+
+    /**
+     * The Club email copies box (2.0.5), for an account with extra addresses
+     * or stopped ones: each address with its added date (and why copies
+     * don't go to it, when they don't), each stopped address with Allow
+     * again. Addresses in full: Member Lookup is for administrators. ''
+     * when there is nothing to show.
+     */
+    public static function copies_card_html($user_id) {
+        $user_id = intval($user_id);
+        if ($user_id <= 0 || !class_exists('TeamOversight_Email_Copies')) {
+            return '';
+        }
+        $facts = TeamOversight_Email_Copies::admin_facts($user_id);
+        if (!$facts['listed'] && !$facts['stopped']) {
+            return '';
+        }
+        $html = '<div class="murvc-card" id="email-copies"><h3>Club email copies</h3>';
+        if ($facts['listed']) {
+            $html .= '<table class="murvc-kv">';
+            foreach ($facts['listed'] as $i => $row) {
+                $ts = $row['added'] !== '' ? strtotime($row['added']) : false;
+                $html .= '<tr><th>' . ($i === 0 ? 'Copies to' : '&nbsp;') . '</th><td><a href="mailto:' . esc_attr($row['address']) . '">' . esc_html($row['address']) . '</a>'
+                    . ($ts ? ' <span class="murvc-muted">added ' . esc_html(date('j M Y', $ts)) . '</span>' : '')
+                    . ($row['why_not'] !== '' ? '<br><span class="murvc-muted">' . esc_html('No copies go: ' . $row['why_not'] . '.') . '</span>' : '')
+                    . '</td></tr>';
+            }
+            $html .= '</table>';
+        } else {
+            $html .= '<p class="murvc-muted">No extra addresses on this account.</p>';
+        }
+        if ($facts['stopped']) {
+            $html .= '<p><strong>Asked to stop</strong> <span class="murvc-muted">(the member can\'t add these back)</span></p><table class="murvc-kv">';
+            foreach ($facts['stopped'] as $address) {
+                $html .= '<tr><td>' . esc_html($address) . '</td><td>'
+                    . '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" class="murvc-news-form" onsubmit="return confirm(' . esc_attr(wp_json_encode('Only allow it again when the person at that address has asked. Allow copies to ' . $address . ' again?')) . ');">'
+                    . '<input type="hidden" name="action" value="' . esc_attr(self::COPIES_ACTION) . '">'
+                    . '<input type="hidden" name="user" value="' . $user_id . '">'
+                    . '<input type="hidden" name="address" value="' . esc_attr($address) . '">'
+                    . '<input type="hidden" name="_wpnonce" value="' . esc_attr(wp_create_nonce(self::COPIES_ACTION . '_' . $user_id)) . '">'
+                    . '<button type="submit" class="button button-small">Allow again</button></form>'
+                    . '</td></tr>';
+            }
+            $html .= '</table>';
+        }
+        $html .= '<p class="murvc-muted">Each address gets its own copy of fee, trial, offer, Social League and club mailout emails, never sign-in or password emails. The member changes them on their profile; every copy has a link to stop them.</p>';
+        return $html . '</div>';
     }
 
     /** admin-post murvc_news_admin: Stop club news / Start them again for one account, then back to their page. */
@@ -1064,6 +1165,8 @@ class TeamOversight_Member_Lookup {
                     <?php echo self::news_row_html($user->ID); // Built from escaped parts. ?>
                 </table>
             </div>
+
+            <?php echo self::copies_card_html($user->ID); // Club email copies (2.0.5), built from escaped parts. ?>
 
             <div class="murvc-card">
                 <h3>Membership</h3>

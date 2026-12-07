@@ -30,6 +30,11 @@ if (!defined('ABSPATH')) {
  *  - A mailout row is never deleted once sent; a draft can be. Recipient rows
  *    of a mailout finished more than KEEP_DAYS ago are pruned daily (the
  *    mailout keeps its totals).
+ *  - 2.0.5: a person's extra addresses (TeamOversight_Email_Copies) get
+ *    copies of both kinds as their own recipient rows (copy_of), made at
+ *    Send and checked again at send time; a copy of club news carries the
+ *    copy's stop page, never the person's unsubscribe link. Copies never
+ *    count in the people total.
  */
 class TeamOversight_Mailouts {
 
@@ -124,6 +129,7 @@ class TeamOversight_Mailouts {
     /** The signing key, once read in this request (secret()). */
     private static $secret = null;
     private static $tables_exist = null;
+    private static $copies_ready = null;
 
     // ------------------------------------------------------------------
     // Hooks
@@ -243,7 +249,10 @@ class TeamOversight_Mailouts {
      * has NO unique key on user_id: an account merge re-points user ids, and a
      * unique key would make it fail; send() dedupes in code, and the sender
      * leaves out a row whose account already has one sent (process_row()). Its groups column
-     * is group_keys, because GROUPS is a reserved word in MySQL 8.
+     * is group_keys, because GROUPS is a reserved word in MySQL 8. copy_of (2.0.5): 0 for a
+     * person's row; on a copy to one of their extra addresses (TeamOversight_Email_Copies),
+     * the id of the person's own row (user_id and name are the person's, email the copy's
+     * address). A table made before 2.0.5 gets it in migrate_database() (one guarded ALTER).
      */
     public static function tables_sql() {
         global $wpdb;
@@ -299,6 +308,7 @@ class TeamOversight_Mailouts {
                 next_try_at datetime DEFAULT NULL,
                 sent_at datetime DEFAULT NULL,
                 error varchar(255) NOT NULL DEFAULT '',
+                copy_of bigint(20) unsigned NOT NULL DEFAULT 0,
                 PRIMARY KEY  (id),
                 KEY mailout_status (mailout_id, status),
                 KEY status_sent (status, sent_at),
@@ -315,6 +325,67 @@ class TeamOversight_Mailouts {
                 && (bool) $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like(self::recipients_table())));
         }
         return self::$tables_exist;
+    }
+
+    /**
+     * 2.0.5: copies to members' extra addresses can be made: both tables,
+     * the recipients' copy_of column (added on init) and
+     * TeamOversight_Email_Copies. Read once per request.
+     */
+    public static function copies_ready($fresh = false) {
+        global $wpdb;
+        if ($fresh || self::$copies_ready === null) {
+            self::$copies_ready = class_exists('TeamOversight_Email_Copies') && self::tables_exist($fresh)
+                && !empty($wpdb->get_results($wpdb->prepare('SHOW COLUMNS FROM ' . self::recipients_table() . ' LIKE %s', 'copy_of')));
+        }
+        return self::$copies_ready;
+    }
+
+    /**
+     * The copy rows for these people (resolve()'s people, all of them
+     * getting it): one per extra address on their account now, never an
+     * address that is some account's own email (that account gets its own
+     * mail) or one already listed. Each: user_id (the person), email (the
+     * copy's address), name, groups, program, the person's row comes first.
+     */
+    public static function copy_people(array $people) {
+        if (!self::copies_ready() || !$people) {
+            return array();
+        }
+        $by_user = array();
+        foreach ($people as $person) {
+            $by_user[intval($person['user_id'])] = $person;
+        }
+        $lists = TeamOversight_Email_Copies::addresses_for(array_keys($by_user));
+        if (!$lists) {
+            return array();
+        }
+        $all = array();
+        foreach ($lists as $addresses) {
+            $all = array_merge($all, $addresses);
+        }
+        $taken = TeamOversight_Email_Copies::account_emails($all);
+        $out = array();
+        $seen = array();
+        foreach ($by_user as $uid => $person) {
+            if (empty($lists[$uid])) {
+                continue;
+            }
+            foreach ($lists[$uid] as $address) {
+                if (isset($taken[$address]) || isset($seen[$address])) {
+                    continue;
+                }
+                $seen[$address] = true;
+                $out[] = array(
+                    'user_id' => $uid,
+                    'email' => $address,
+                    'name' => (string) $person['name'],
+                    'groups' => isset($person['groups']) ? (array) $person['groups'] : array(),
+                    'program' => isset($person['program']) ? (string) $person['program'] : '',
+                );
+            }
+        }
+        return $out;
     }
 
     // ------------------------------------------------------------------
@@ -369,18 +440,26 @@ class TeamOversight_Mailouts {
      * to try again), failed_final, unknown (may have gone), skipped (left out,
      * also by reason in skipped_reasons), cancelled; and the page's figures:
      * waiting (pending + sending + failed), problems (failed_final + unknown),
-     * left_out (skipped), rows.
+     * left_out (skipped), rows; and (2.0.5) copies (the copy rows, all
+     * counted in the figures above too) and copies_sent.
      */
     public static function counts($id) {
         global $wpdb;
-        $out = array('pending' => 0, 'sending' => 0, 'sent' => 0, 'failed' => 0, 'failed_final' => 0, 'unknown' => 0, 'skipped' => 0, 'cancelled' => 0, 'skipped_reasons' => array(), 'waiting' => 0, 'problems' => 0, 'left_out' => 0, 'rows' => 0);
+        $out = array('pending' => 0, 'sending' => 0, 'sent' => 0, 'failed' => 0, 'failed_final' => 0, 'unknown' => 0, 'skipped' => 0, 'cancelled' => 0, 'skipped_reasons' => array(), 'waiting' => 0, 'problems' => 0, 'left_out' => 0, 'rows' => 0, 'copies' => 0, 'copies_sent' => 0);
         if (!self::tables_exist()) {
             return $out;
         }
-        $rows = $wpdb->get_results($wpdb->prepare('SELECT status, final, reason, COUNT(*) AS n FROM ' . self::recipients_table() . ' WHERE mailout_id = %d GROUP BY status, final, reason', intval($id)));
+        $ready = self::copies_ready();
+        $rows = $wpdb->get_results($wpdb->prepare('SELECT status, final, reason, ' . ($ready ? '(copy_of > 0) AS is_copy, ' : '') . 'COUNT(*) AS n FROM ' . self::recipients_table() . ' WHERE mailout_id = %d GROUP BY status, final, reason' . ($ready ? ', is_copy' : ''), intval($id)));
         foreach ((array) $rows as $r) {
             $n = intval($r->n);
             $out['rows'] += $n;
+            if (!empty($r->is_copy)) {
+                $out['copies'] += $n;
+                if ((string) $r->status === 'sent') {
+                    $out['copies_sent'] += $n;
+                }
+            }
             $status = (string) $r->status;
             if ($status === 'failed') {
                 $out[intval($r->final) ? 'failed_final' : 'failed'] += $n;
@@ -1652,12 +1731,16 @@ class TeamOversight_Mailouts {
      * of this version was sent; then, in one transaction, set the mailout
      * sending (compare-and-set on draft + version) and freeze the list: one
      * pending row per person (their email and name now, their groups) and one
-     * skipped row per account left out (no email, unsubscribed). The sender
-     * (tick()) does the rest. Returns array(ok, errors, total, left_out).
+     * skipped row per account left out (no email, unsubscribed); then (2.0.5)
+     * one pending copy row per extra address of each person getting it
+     * (copy_people(): read now; the person's own row id in copy_of). The
+     * sender (tick()) does the rest. The people total is what $shown_total
+     * is checked against; copies are never in it. Returns array(ok, errors,
+     * total, left_out, copies).
      */
     public static function send($id, $version, $shown_total, $actor) {
         global $wpdb;
-        $out = array('ok' => false, 'errors' => array(), 'total' => 0, 'left_out' => 0);
+        $out = array('ok' => false, 'errors' => array(), 'total' => 0, 'left_out' => 0, 'copies' => 0);
         if (!self::tables_exist()) {
             $out['errors'][] = 'Mailouts aren\'t set up on this site yet. Reload the page.';
             return $out;
@@ -1695,6 +1778,7 @@ class TeamOversight_Mailouts {
         $actor = intval($actor);
         $now = self::now();
         $left = count($resolved['left']);
+        $copies = self::copy_people(array_values($resolved['people']));
         $wpdb->query('START TRANSACTION');
         $ok = false;
         try {
@@ -1704,7 +1788,8 @@ class TeamOversight_Mailouts {
             ));
             if ($n === 1) {
                 $ok = self::insert_rows(intval($row->id), $resolved['people'], 'pending')
-                    && self::insert_rows(intval($row->id), $resolved['left'], 'skipped');
+                    && self::insert_rows(intval($row->id), $resolved['left'], 'skipped')
+                    && self::insert_copy_rows(intval($row->id), $copies);
             }
         } catch (\Throwable $e) {
             $ok = false;
@@ -1718,14 +1803,59 @@ class TeamOversight_Mailouts {
             return $out;
         }
         $wpdb->query('COMMIT');
-        self::log($row, 'sent to ' . number_format($total) . ' ' . ($total === 1 ? 'person' : 'people') . ' by ' . self::actor_name($actor) . ($left ? ' (' . number_format($left) . ' left out)' : ''));
+        self::log($row, 'sent to ' . number_format($total) . ' ' . ($total === 1 ? 'person' : 'people') . ' by ' . self::actor_name($actor) . ($left ? ' (' . number_format($left) . ' left out)' : '')
+            . ($copies ? ', and ' . self::copies_words(count($copies)) : ''));
         self::set_sending_flag();
         self::ensure_schedule();
         self::spawn();
         $out['ok'] = true;
         $out['total'] = $total;
         $out['left_out'] = $left;
+        $out['copies'] = count($copies);
         return $out;
+    }
+
+    /** "1 copy to an extra address" / "37 copies to extra addresses". */
+    public static function copies_words($n) {
+        $n = intval($n);
+        return number_format($n) . ($n === 1 ? ' copy to an extra address' : ' copies to extra addresses');
+    }
+
+    /**
+     * The copy rows (2.0.5), pending, each with copy_of = its person's own
+     * pending row of this mailout. Inside send()'s transaction.
+     */
+    private static function insert_copy_rows($mailout_id, array $copies) {
+        global $wpdb;
+        if (!$copies) {
+            return true;
+        }
+        $row_of = array();
+        foreach ((array) $wpdb->get_results($wpdb->prepare('SELECT id, user_id FROM ' . self::recipients_table() . " WHERE mailout_id = %d AND status = 'pending' AND copy_of = 0", $mailout_id)) as $r) {
+            $row_of[intval($r->user_id)] = intval($r->id);
+        }
+        foreach (array_chunk($copies, 200) as $chunk) {
+            $values = array();
+            foreach ($chunk as $copy) {
+                $uid = intval($copy['user_id']);
+                if (!isset($row_of[$uid])) {
+                    continue;
+                }
+                $values[] = $wpdb->prepare(
+                    "(%d, %d, %s, %s, %s, 'pending', '', %d)",
+                    $mailout_id, $uid, self::cut($copy['email'], 190), self::cut($copy['name'], 190),
+                    self::group_string($copy['groups'], $copy['program']), $row_of[$uid]
+                );
+            }
+            if (!$values) {
+                continue;
+            }
+            $n = $wpdb->query('INSERT INTO ' . self::recipients_table() . ' (mailout_id, user_id, email, name, group_keys, status, reason, copy_of) VALUES ' . implode(', ', $values));
+            if ($n === false || intval($n) !== count($values)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Recipient rows, 200 to an INSERT. $status 'pending' or 'skipped' (then each person's reason). */
@@ -1938,10 +2068,13 @@ class TeamOversight_Mailouts {
     /**
      * The headers: the Sender settings' From (as the other club emails), the
      * mailout's Reply-To or else the Sender settings' Reply-To, the mailout's
-     * id, and for club news the one-click unsubscribe (RFC 8058).
+     * id, and for club news the one-click unsubscribe (RFC 8058). A copy to
+     * an extra address (2.0.5: $copy_stop, its stop page) carries that stop
+     * page as its one-click unsubscribe instead, for both kinds, and never
+     * the person's own.
      * TeamOversight_Email::send() adds the content type and the club marker.
      */
-    private static function headers($row, $user_id) {
+    private static function headers($row, $user_id, $copy_stop = '') {
         $headers = array();
         foreach (TeamOversight_Payments::get_email_headers() as $header) {
             if (stripos($header, 'Reply-To:') !== 0) {
@@ -1956,7 +2089,10 @@ class TeamOversight_Mailouts {
             $headers[] = 'Reply-To: ' . $reply_to;
         }
         $headers[] = self::MAILOUT_HEADER . ': ' . intval($row->id);
-        if ($row->kind === 'news' && intval($user_id) > 0) {
+        if ($copy_stop !== '') {
+            $headers[] = 'List-Unsubscribe: <' . $copy_stop . '>';
+            $headers[] = 'List-Unsubscribe-Post: List-Unsubscribe=One-Click';
+        } elseif ($row->kind === 'news' && intval($user_id) > 0) {
             $headers[] = 'List-Unsubscribe: <' . self::unsubscribe_url($user_id) . '>';
             $headers[] = 'List-Unsubscribe-Post: List-Unsubscribe=One-Click';
         }
@@ -1966,9 +2102,13 @@ class TeamOversight_Mailouts {
     /**
      * One person's email: array(subject, email (render()'s html, text, id),
      * headers). $groups: the recipient row's groups (or keys), for the why
-     * line. $test adds [TEST] to the subject.
+     * line. $test adds [TEST] to the subject. $copy_stop (2.0.5): the stop
+     * page of a copy to one of the person's extra addresses; then the email
+     * carries the copy note (TeamOversight_Email::with_copy_note()), and for
+     * club news the footer's unsubscribe link and List-Unsubscribe are that
+     * stop page, never the person's own unsubscribe page.
      */
-    public static function build_email($row, $user_id, $name, $email, $groups, $test = false) {
+    public static function build_email($row, $user_id, $name, $email, $groups, $test = false, $copy_stop = '') {
         $row = is_object($row) ? clone $row : (object) $row;
         foreach (array('kind', 'subject', 'heading', 'preheader', 'body', 'button_label', 'button_url', 'image_alt', 'reply_to') as $key) {
             $row->$key = isset($row->$key) ? (string) $row->$key : '';
@@ -1978,6 +2118,7 @@ class TeamOversight_Mailouts {
         $kind = $row->kind === 'news' ? 'news' : 'notice';
         $row->kind = $kind;
         $user_id = intval($user_id);
+        $copy_stop = is_string($copy_stop) ? trim($copy_stop) : '';
         $vars = array('{first_name}' => TeamOversight_Email::first_name($user_id, (string) $name));
         $body = $row->body;
         $button = null;
@@ -2002,14 +2143,17 @@ class TeamOversight_Mailouts {
             'preheader' => $row->preheader,
             'why' => self::why_line($groups, self::audience_of($row)),
             'image' => $image,
-            'unsubscribe_url' => ($kind === 'news' && $user_id > 0) ? self::unsubscribe_url($user_id) : '',
+            'unsubscribe_url' => $kind === 'news' ? ($copy_stop !== '' ? $copy_stop : ($user_id > 0 ? self::unsubscribe_url($user_id) : '')) : '',
             'link_buttons' => true,
         ));
+        if ($copy_stop !== '') {
+            $built = TeamOversight_Email::with_copy_note($built, TeamOversight_Email_Copies::member_name($user_id), $copy_stop);
+        }
         $subject = TeamOversight_Email::fill($row->subject, $vars);
         if ($test) {
             $subject = '[TEST] ' . $subject;
         }
-        return array($subject, $built, self::headers($row, $user_id));
+        return array($subject, $built, self::headers($row, $user_id, $copy_stop));
     }
 
     // ------------------------------------------------------------------
@@ -2197,6 +2341,9 @@ class TeamOversight_Mailouts {
             self::finish_row($id, array('status' => 'skipped', 'reason' => 'no_account', 'final' => 1));
             return 'skipped';
         }
+        if (!empty($r->copy_of)) {
+            return self::process_copy_row($r, $mailout, $user);
+        }
         $email_address = (string) $user->user_email;
         if (!is_email($email_address)) {
             self::finish_row($id, array('status' => 'skipped', 'reason' => 'no_email', 'final' => 1));
@@ -2209,9 +2356,10 @@ class TeamOversight_Mailouts {
         // One email per person: an account merge after Send re-points a row to an account that may
         // already have one here, and an undo of that merge points it back. Another row of this mailout
         // for the account, or that went to this address, that went, is going or may have gone means
-        // this one is left out.
+        // this one is left out. A copy row (2.0.5) carries the person's user_id but isn't their email.
+        $own_rows = self::copies_ready() ? '(copy_of = 0 AND user_id = %d)' : 'user_id = %d';
         $other = intval($wpdb->get_var($wpdb->prepare(
-            'SELECT COUNT(*) FROM ' . self::recipients_table() . " WHERE mailout_id = %d AND id <> %d AND (user_id = %d OR email = %s) AND status IN ('sent', 'sending', 'unknown')",
+            'SELECT COUNT(*) FROM ' . self::recipients_table() . " WHERE mailout_id = %d AND id <> %d AND ($own_rows OR email = %s) AND status IN ('sent', 'sending', 'unknown')",
             intval($mailout->id), $id, intval($user->ID), $email_address
         )));
         if ($other > 0) {
@@ -2237,6 +2385,74 @@ class TeamOversight_Mailouts {
         }
         if ($sent) {
             self::finish_row($id, array('status' => 'sent', 'sent_at' => self::now(), 'email' => self::cut($email_address, 190), 'error' => '', 'next_try_at' => null));
+            return 'sent';
+        }
+        $tries = intval($r->tries) + 1;
+        $final = $tries >= self::MAX_TRIES;
+        self::finish_row($id, array(
+            'status' => 'failed',
+            'final' => $final ? 1 : 0,
+            'reason' => 'mail_failed',
+            'next_try_at' => $final ? null : self::time_ago(-self::RETRY_MINUTES * 60),
+            'error' => TeamOversight_Log::cut_bytes($error !== '' ? $error : 'The mail system reported a failure.', 250),
+        ));
+        return 'failed';
+    }
+
+    /**
+     * A copy row (2.0.5): the person's copy to one of their extra addresses.
+     * Left out when the address is no longer one of theirs
+     * (TeamOversight_Email_Copies::addresses(), read now: copy_removed), is
+     * now some account's own email (copy_account), when the person has
+     * unsubscribed from club news (news only), or when another row of this
+     * mailout to that address went, is going or may have gone (duplicate).
+     * Else the person's email with the copy note and the copy's stop page,
+     * to that address only.
+     */
+    private static function process_copy_row($r, $mailout, $user) {
+        global $wpdb;
+        $id = intval($r->id);
+        $address = TeamOversight_Email_Copies::normalise($r->email);
+        if (!in_array($address, TeamOversight_Email_Copies::addresses(intval($user->ID)), true)) {
+            self::finish_row($id, array('status' => 'skipped', 'reason' => 'copy_removed', 'final' => 1));
+            return 'skipped';
+        }
+        if (TeamOversight_Email_Copies::account_emails(array($address))) {
+            self::finish_row($id, array('status' => 'skipped', 'reason' => 'copy_account', 'final' => 1));
+            return 'skipped';
+        }
+        if ($mailout->kind === 'news' && self::is_opted_out(intval($user->ID))) {
+            self::finish_row($id, array('status' => 'skipped', 'reason' => 'unsubscribed', 'final' => 1));
+            return 'skipped';
+        }
+        $other = intval($wpdb->get_var($wpdb->prepare(
+            'SELECT COUNT(*) FROM ' . self::recipients_table() . " WHERE mailout_id = %d AND id <> %d AND email = %s AND status IN ('sent', 'sending', 'unknown')",
+            intval($mailout->id), $id, $address
+        )));
+        if ($other > 0) {
+            self::finish_row($id, array('status' => 'skipped', 'reason' => 'duplicate', 'final' => 1));
+            return 'skipped';
+        }
+        $error = '';
+        $catch = function ($wp_error) use (&$error) {
+            if (is_wp_error($wp_error)) {
+                $error = (string) $wp_error->get_error_message();
+            }
+        };
+        $sent = false;
+        add_action('wp_mail_failed', $catch);
+        try {
+            $stop = TeamOversight_Email_Copies::stop_url(intval($user->ID), $address);
+            list($subject, $email, $headers) = self::build_email($mailout, intval($user->ID), (string) $user->display_name, $address, (string) $r->group_keys, false, $stop);
+            $sent = TeamOversight_Email::send($address, $subject, $email, $headers);
+        } catch (\Throwable $e) {
+            $sent = false;
+            $error = 'Sending failed (' . get_class($e) . ' in ' . basename($e->getFile()) . ':' . $e->getLine() . ').';
+        } finally {
+            remove_action('wp_mail_failed', $catch);
+        }
+        if ($sent) {
+            self::finish_row($id, array('status' => 'sent', 'sent_at' => self::now(), 'error' => '', 'next_try_at' => null));
             return 'sent';
         }
         $tries = intval($r->tries) + 1;
@@ -2713,6 +2929,17 @@ class TeamOversight_Mailouts {
             $body = '<p>' . ($first !== '' ? 'Hi ' . $first . '. ' : '') . 'This stops the club\'s emails about its programs and events. Club notices and emails about your membership still come.</p>'
                 . $button('stop', 'Stop club news', true);
         }
+        return self::page_html('Club news emails', $heading, $body);
+    }
+
+    /**
+     * A small standalone page in the club look (the unsubscribe page, and
+     * from 2.0.5 the email copies' stop page): the club's name and logo, the
+     * label above the heading, the heading, then $body_html (already
+     * escaped). Buttons with class go (blue) or quiet (outlined).
+     */
+    public static function page_html($label, $heading, $body_html) {
+        $body = (string) $body_html;
         $c = array(
             'light' => TeamOversight_Email::LIGHT, 'red' => TeamOversight_Email::RED, 'navy' => TeamOversight_Email::NAVY,
             'ink' => TeamOversight_Email::INK, 'muted' => TeamOversight_Email::MUTED, 'blue' => TeamOversight_Email::BLUE, 'line' => TeamOversight_Email::LINE,
@@ -2743,7 +2970,7 @@ button.quiet{background:#fff;color:' . $c['navy'] . ';border:2px solid ' . $c['n
 <body>
 <div class="card">
 <div class="club"><img src="' . esc_url(TeamOversight_Email::logo_url()) . '" alt="Renegades"><div><small>Melbourne University</small><strong>Renegades Volleyball Club</strong></div></div>
-<p class="label">Club news emails</p>
+<p class="label">' . esc_html($label) . '</p>
 <h1>' . esc_html($heading) . '</h1>
 ' . $body . '
 </div>
@@ -2798,7 +3025,9 @@ button.quiet{background:#fff;color:' . $c['navy'] . ';border:2px solid ' . $c['n
     /**
      * A recipient row's status in words: Sent DATE, Waiting, Problem: why,
      * Left out: unsubscribed / no email / no account / merged into an account
-     * already on the list, Cancelled.
+     * already on the list (a copy: this address already got it) / the address
+     * is no longer on the account / the address has its own account (2.0.5,
+     * copies), Cancelled.
      */
     public static function status_words($r) {
         $r = (object) $r;
@@ -2814,7 +3043,11 @@ button.quiet{background:#fff;color:' . $c['navy'] . ';border:2px solid ' . $c['n
             case 'unknown':
                 return 'Problem: stopped part-way, it may or may not have been delivered';
             case 'skipped':
-                $reasons = array('unsubscribed' => 'unsubscribed', 'no_email' => 'no email', 'no_account' => 'no account', 'duplicate' => 'merged into an account already on the list');
+                $reasons = array('unsubscribed' => 'unsubscribed', 'no_email' => 'no email', 'no_account' => 'no account', 'duplicate' => 'merged into an account already on the list',
+                    'copy_removed' => 'the address is no longer on the account', 'copy_account' => 'the address has its own account');
+                if ((string) $r->reason === 'duplicate' && !empty($r->copy_of)) {
+                    return 'Left out: this address already got it';
+                }
                 return 'Left out: ' . (isset($reasons[(string) $r->reason]) ? $reasons[(string) $r->reason] : 'left out');
             case 'cancelled':
                 return 'Cancelled';

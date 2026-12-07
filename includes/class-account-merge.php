@@ -333,6 +333,9 @@ class TeamOversight_Account_Merge {
             // 2.0.2: Happy to help (TeamOversight_Volunteers::ALL_KEYS): the answers and their date, copied whole.
             'Helping at the club' => array('volunteer_interest', 'volunteer_phone', 'volunteer_parent_name', 'volunteer_parent_email',
                 'volunteer_parent_phone', 'volunteer_skills', 'volunteer_skills_other', 'volunteer_roles', 'volunteer_roles_other', 'volunteer_updated'),
+            // 2.0.5: the extra addresses that get copies of club emails (TeamOversight_Email_Copies::KEYS) and their
+            // added dates, copied whole. The stopped list (murvc_copy_stopped) is combined below instead.
+            'Club email copies' => array('notify_email_1', 'notify_email_2', 'murvc_copy_added'),
         );
     }
 
@@ -586,7 +589,7 @@ class TeamOversight_Account_Merge {
         $kept_profile_year = isset($km['profile_confirmed_year'][0]) ? $km['profile_confirmed_year'][0] : null;
         $special = array('team_history', 'profile_confirmed_year', 'murvc_overdue_last_reminded', '_um_last_login',
             'wc_last_active', 'paying_customer', 'billing_email', 'wc_square_customer_id', 'profile_photo', 'cover_photo',
-            'murvc_vv_confirmed', self::MERGED_META);
+            'murvc_vv_confirmed', 'murvc_copy_stopped', self::MERGED_META);
 
         foreach ($extra_meta as $eid => $em) {
             foreach ($em as $key => $values) {
@@ -673,6 +676,29 @@ class TeamOversight_Account_Merge {
                     $set[$key] = array(maybe_serialize($union));
                     $merged[$key] = implode(', ', $union);
                 }
+            }
+        }
+
+        // 2.0.5: addresses that stopped getting copies of club emails, on any of the accounts (a stop is never
+        // lost by a merge, so the member can't add the address back that way).
+        $stopped_union = array();
+        foreach ($sources as $m) {
+            if (empty($m['murvc_copy_stopped'])) {
+                continue;
+            }
+            $v = maybe_unserialize($m['murvc_copy_stopped'][0]);
+            foreach (is_array($v) ? $v : array() as $address) {
+                $address = is_scalar($address) ? strtolower(trim((string) $address)) : '';
+                if ($address !== '' && !in_array($address, $stopped_union, true)) {
+                    $stopped_union[] = $address;
+                }
+            }
+        }
+        if (!empty($stopped_union)) {
+            $old = isset($km['murvc_copy_stopped'][0]) ? maybe_unserialize($km['murvc_copy_stopped'][0]) : array();
+            if (!is_array($old) || count($old) !== count($stopped_union)) {
+                $set['murvc_copy_stopped'] = array(maybe_serialize($stopped_union));
+                $merged['murvc_copy_stopped'] = count($stopped_union) . ' ' . (count($stopped_union) === 1 ? 'address' : 'addresses') . ' that stopped club email copies (combined)';
             }
         }
 

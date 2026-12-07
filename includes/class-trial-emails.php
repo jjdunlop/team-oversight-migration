@@ -443,7 +443,10 @@ class TeamOversight_Trial_Emails {
 
         $vars = self::get_vars($application);
         list($subject, $email) = self::render($event, $vars);
-        $sent = TeamOversight_Email::send($to, $subject, $email, self::get_headers());
+        // 2.0.5: the applicant's extra addresses get copies (TeamOversight_Email_Copies).
+        $headers = self::get_headers();
+        $headers[] = TeamOversight_Email_Copies::member_header();
+        $sent = TeamOversight_Email::send($to, $subject, $email, $headers);
 
         TeamOversight_Log::add(
             'email_trial',

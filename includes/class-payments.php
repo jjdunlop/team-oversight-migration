@@ -664,7 +664,10 @@ class TeamOversight_Payments {
             list($cards, $totals) = self::fee_cards($person['invoices']);
             list($subject, $email) = self::render_reminder_email($person, $cards, $totals, $checklist_url);
 
-            if (TeamOversight_Email::send($person['email'], $subject, $email, self::get_email_headers())) {
+            // 2.0.5: the member's extra addresses get copies (TeamOversight_Email_Copies).
+            $headers = self::get_email_headers();
+            $headers[] = TeamOversight_Email_Copies::member_header();
+            if (TeamOversight_Email::send($person['email'], $subject, $email, $headers)) {
                 update_user_meta($person['user_id'], self::REMINDER_META, time());
                 $report['sent']++;
                 if (class_exists('TeamOversight_Log')) {
