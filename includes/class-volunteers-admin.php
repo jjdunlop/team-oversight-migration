@@ -15,9 +15,12 @@ if (!defined('ABSPATH')) {
  * value that isn't one of them reads as Any. The CSV is admin-post
  * murvc_happy_to_help_csv (nonce murvc_happy_to_help_csv, no-cache headers):
  * member-typed text goes through TeamOversight_Exports::csv_cell(), and a
- * phone column only when it isn't a plain number (phone_cell()), so a real
- * number is never changed and junk typed into a phone box can't run as a
- * formula. Display names are decoded once and escaped once.
+ * phone column only when it isn't a plain number or starts with +
+ * (phone_cell()), so a local number is never changed and nothing typed into
+ * a phone box can run as a formula. Rows are written with no escape
+ * character (fputcsv()'s fifth argument ''), so a backslash before a quote
+ * can't end a cell early and start an unguarded one. Display names are
+ * decoded once and escaped once.
  */
 class TeamOversight_Volunteers_Admin {
 
@@ -120,10 +123,15 @@ class TeamOversight_Volunteers_Admin {
         return esc_html($f);
     }
 
-    /** A phone number for the CSV: formatted, and through csv_cell() only when it isn't a plain number. */
+    /**
+     * A phone number for the CSV: formatted, and through csv_cell() unless it
+     * is a plain number that doesn't start with +. A spreadsheet reads a
+     * leading + as a formula (+44 7700 900123 is an error, +1-2 is -1), and
+     * format_phone() only turns +61 numbers into the local form.
+     */
     public static function phone_cell($raw) {
         $f = TeamOversight_Coach_Portal::format_phone($raw);
-        return self::is_plain_phone($f) ? $f : TeamOversight_Exports::csv_cell($f);
+        return (self::is_plain_phone($f) && $f[0] !== '+') ? $f : TeamOversight_Exports::csv_cell($f);
     }
 
     private static function since_words($ymd) {
@@ -166,7 +174,7 @@ class TeamOversight_Volunteers_Admin {
         echo '<div class="wrap murvc-volunteers-admin">';
         self::styles();
         echo '<h1>Happy to help</h1>';
-        echo '<p>Members, and parents of members, who ticked <em>Helping at the club</em> on the sign-up or profile form. Unticking both boxes and saving takes someone off this list and clears their answers. The answers aren\'t shown on profiles.</p>';
+        echo '<p>Members, and parents of members, who ticked <em>Helping at the club</em> on the sign-up or profile form. Unticking both boxes and saving takes someone off this list and clears their answers; unticking one clears the details that went with it. The answers aren\'t shown on profiles.</p>';
 
         $self_count = 0;
         foreach ($all as $row) {
@@ -334,7 +342,9 @@ class TeamOversight_Volunteers_Admin {
         $cell = array('TeamOversight_Exports', 'csv_cell');
         $out = fopen('php://temp', 'w+');
         fwrite($out, "\xEF\xBB\xBF");
-        fputcsv($out, self::CSV_HEADER);
+        // No escape character (PHP 7.4+): with PHP's default backslash, a typed \" is written without
+        // its quote doubled, so a spreadsheet ends the cell there and reads what follows as new cells.
+        fputcsv($out, self::CSV_HEADER, ',', '"', '');
         foreach ($rows as $row) {
             $who = self::who_words($row['who']);
             fputcsv($out, array(
@@ -352,7 +362,7 @@ class TeamOversight_Volunteers_Admin {
                 call_user_func($cell, implode('; ', $row['roles'])),
                 call_user_func($cell, $row['roles_other']),
                 (string) $row['since'],
-            ));
+            ), ',', '"', '');
         }
         rewind($out);
         $csv = (string) stream_get_contents($out);

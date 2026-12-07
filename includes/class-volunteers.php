@@ -13,8 +13,11 @@ if (!defined('ABSPATH')) {
  * form. Those fields live in the Ultimate Member forms (a site setting, set
  * up by a script kept with the design documents, outside this repository),
  * and UM writes them to user meta under the volunteer_* keys below. This
- * class only reads them, stamps volunteer_updated, and clears every key when
- * a save leaves "Happy to help" unticked.
+ * class reads them, stamps volunteer_updated, clears every key when a save
+ * leaves "Happy to help" unticked, drops the details of an option that isn't
+ * ticked (drop_withdrawn()), and takes the answers out of UM's own copy of
+ * the sign-up form, the user meta submitted (forget_submitted()), after every
+ * sign-up and profile save, so the volunteer_* keys are the only copy.
  *
  * The rules (committee members may rename option labels in the form
  * builder, so no label is ever matched exactly):
@@ -25,7 +28,8 @@ if (!defined('ABSPATH')) {
  *    else the profile's mobile_number;
  *  - parent details count only when a parent or guardian offered (UM's
  *    conditional logic only hides a field in the browser: a hidden value is
- *    still posted and saved, so stale values are ignored, never shown);
+ *    still posted and saved, so the readers ignore it, and drop_withdrawn()
+ *    deletes it after the save);
  *  - under 18: birth_date (YYYY/MM/DD or YYYY-MM-DD) after today less 18
  *    years; no usable date counts as an adult.
  *
@@ -38,7 +42,10 @@ if (!defined('ABSPATH')) {
  *    after every write and before UM's redirect; the yearly profile check, a
  *    site snippet, uses the same hook at 10);
  *  - um_registration_set_extra_data priority 20: after UM saved the sign-up
- *    form's fields, well before its redirect.
+ *    form's fields and its submitted copy, well before its redirect.
+ * Not UM's um_before_save_filter_submitted filter for the submitted copy:
+ * UM hands that same array to update_profile(), so the answers would never
+ * be saved.
  *
  * Nothing here sends mail, logs member data, or touches the UM forms.
  */
@@ -97,7 +104,11 @@ class TeamOversight_Volunteers {
         }
     }
 
-    /** um_user_after_updating_profile, priority 5: stamp when the answers changed, clear them when unticked. */
+    /**
+     * um_user_after_updating_profile, priority 5: stamp when the answers
+     * changed, clear them when unticked, then drop a withdrawn option's
+     * details and UM's sign-up copy of the answers.
+     */
     public static function after_profile_save($to_update, $user_id = 0, $args = array()) {
         $uid = intval($user_id);
         if ($uid <= 0) {
@@ -105,25 +116,104 @@ class TeamOversight_Volunteers {
         }
         $before = array_key_exists($uid, self::$before) ? self::$before[$uid] : null;
         unset(self::$before[$uid]);
-        try {
-            self::stamp_if_changed($uid, $before);
-        } catch (\Throwable $e) {
-            // Never break the member's save.
-            error_log('Club Manager: Happy to help stamp failed for user #' . $uid . ': ' . $e->getMessage());
-        }
+        self::settle($uid, $before);
     }
 
-    /** um_registration_set_extra_data, priority 20: a new account's answers (if any) are new. */
+    /**
+     * um_registration_set_extra_data, priority 20: a new account's answers (if
+     * any) are new. This runs after UM wrote its sign-up copy (the user meta
+     * submitted, from set_registration_details()) and saved the fields, and
+     * before its notification emails and redirect.
+     */
     public static function after_registration($user_id, $args = array(), $form_data = array()) {
         $uid = intval($user_id);
         if ($uid <= 0) {
             return;
         }
+        self::settle($uid, self::empty_answers());
+    }
+
+    /** The work after a save: the stamp (or the clear), then the tidy. Never breaks the member's save. */
+    private static function settle($uid, $before) {
         try {
-            self::stamp_if_changed($uid, self::empty_answers());
+            $result = self::stamp_if_changed($uid, $before);
+            // After the compare, so dropping a stale detail never moves Since.
+            if ($result === 'stamped' || $result === 'unchanged') {
+                self::drop_withdrawn($uid);
+            }
+            self::forget_submitted($uid);
         } catch (\Throwable $e) {
             error_log('Club Manager: Happy to help stamp failed for user #' . $uid . ': ' . $e->getMessage());
         }
+    }
+
+    /**
+     * Drop the details of an option that isn't ticked (UM saves a field its
+     * conditions hide): the parent or guardian's name, email and number when
+     * no parent value is ticked, the member's best number when no other value
+     * is. Nothing when volunteer_interest is empty (stamp_if_changed() clears
+     * everything then). Returns the keys deleted.
+     */
+    public static function drop_withdrawn($user_id) {
+        $user_id = intval($user_id);
+        if ($user_id <= 0) {
+            return array();
+        }
+        $interest = self::values(get_user_meta($user_id, self::INTEREST, true));
+        if (!$interest) {
+            return array();
+        }
+        $who = self::who($interest);
+        $keys = array();
+        if (!$who['parent']) {
+            $keys = array('volunteer_parent_name', 'volunteer_parent_email', 'volunteer_parent_phone');
+        }
+        if (!$who['self']) {
+            $keys[] = 'volunteer_phone';
+        }
+        $deleted = array();
+        foreach ($keys as $key) {
+            if (metadata_exists('user', $user_id, $key)) {
+                delete_user_meta($user_id, $key);
+                $deleted[] = $key;
+            }
+        }
+        if ($deleted) {
+            self::forget_um_cache($user_id);
+        }
+        return $deleted;
+    }
+
+    /**
+     * Take the answers out of Ultimate Member's own copy of the sign-up form
+     * (the user meta submitted, shown in UM's user review panel and its
+     * {submitted_registration} emails), so clearing them clears every copy.
+     * The answers themselves stay in the volunteer_* keys. Returns true when
+     * it wrote.
+     */
+    public static function forget_submitted($user_id) {
+        $user_id = intval($user_id);
+        if ($user_id <= 0) {
+            return false;
+        }
+        $submitted = get_user_meta($user_id, 'submitted', true);
+        if (!is_array($submitted)) {
+            return false;
+        }
+        $changed = false;
+        foreach (self::ANSWER_KEYS as $key) {
+            if (array_key_exists($key, $submitted)) {
+                unset($submitted[$key]);
+                $changed = true;
+            }
+        }
+        if (!$changed) {
+            return false;
+        }
+        // Slashed, because update_user_meta() unslashes: the rest of UM's copy goes back exactly as it was read.
+        update_user_meta($user_id, 'submitted', wp_slash($submitted));
+        self::forget_um_cache($user_id);
+        return true;
     }
 
     /**
