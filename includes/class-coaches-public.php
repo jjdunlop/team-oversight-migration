@@ -66,7 +66,9 @@ class TeamOversight_Coaches_Public {
      * A grid tile photo's sizes value (2.0.3): the tile's width at each
      * screen width, for the wall's 2, 3 and 4 columns (4 only on a page
      * with no sidebar). No image size is added: 2x phones take the 600px
-     * file, as WordPress has none between 300 and 600.
+     * file, as WordPress has none between 300 and 600. The numbers mirror
+     * grid_css()'s --cw-wall (at most 1216px), its --cw-gap steps and the
+     * theme's 840px content column: change one and work these out again.
      */
     const GRID_SIZES = '(min-width: 1297px) 290px, (min-width: 960px) calc(25vw - 35px), (min-width: 904px) 270px, (min-width: 700px) calc(33.33vw - 32px), (min-width: 480px) calc(50vw - 38px), calc(50vw - 30px)';
     /** The grid's first tiles whose photos load at once (2.0.3: a row of four). */
@@ -499,7 +501,8 @@ class TeamOversight_Coaches_Public {
      * The home page scroller (1.83.0): the cards of a strip (render_card()'s
      * strip card, with the ctx a strip passes: the use's program, which is
      * '' for every coach so each card shows its first role, and the index;
-     * plus eager, so the first three photos load at once as the grid's do)
+     * plus eager, so the first three photos load at once; a grid loads its
+     * first GRID_EAGER, four)
      * in one row, with --murvc-cards set to how many there are. From
      * SCROLL_LOOP_MIN cards it loops (murvc-coaches--loop): the list is
      * followed by an identical aria-hidden copy whose links take no tab stop
@@ -591,7 +594,7 @@ class TeamOversight_Coaches_Public {
             . ($tiles !== '' ? '<ul class="murvc-cw-grid" role="list">' . $tiles . '</ul>' : '')
             . ($rows !== '' ? '<ul class="murvc-cw-names" role="list">' . $rows . '</ul>' : '')
             . '</div>';
-        return self::styles() . $html . self::filter_script();
+        return self::styles(true) . $html . self::filter_script();
     }
 
     /**
@@ -939,9 +942,14 @@ class TeamOversight_Coaches_Public {
      * motion stops it, hides the copy and lets the row be scrolled by hand.
      * A row too short to loop scrolls by hand, from the keyboard too.
      *
-     * The grid (2.0.3) has its own block, every rule scoped to
+     * The grid (2.0.3) has its own rules, grid_css(), every rule scoped to
      * .murvc-coaches--grid or body.no-sidebar .murvc-coaches--wide, so no
-     * strip or scroller rule changed. Columns: --cw-cols 2, 3 from 700px,
+     * strip or scroller rule changed. They print only when asked for with
+     * $grid true (render_grid() and the editor's preview), once per request
+     * like the rest and in the same <style> element when both are due, so a
+     * program page or the home page never carries the wall's CSS. A tile with
+     * no Read more is ringed at a #coach-<id> address, script or not, since
+     * nothing opens for it. Columns: --cw-cols 2, 3 from 700px,
      * and 4 from 960px only for --wide under body.no-sidebar, where the
      * lists widen to --cw-wall (at most 1216px) around the content
      * column's centre; the bar keeps the column. The select shows under
@@ -956,12 +964,22 @@ class TeamOversight_Coaches_Public {
      * than a closed tile (GRID_SIZES describes that width). Reduced motion
      * stops every animation; forced colours get borders.
      */
-    public static function styles() {
-        if (!empty(self::$printed['styles'])) {
-            return '';
+    public static function styles($grid = false) {
+        $css = '';
+        if (empty(self::$printed['styles'])) {
+            self::$printed['styles'] = true;
+            $css .= self::base_css();
         }
-        self::$printed['styles'] = true;
-        return '<style>
+        if ($grid && empty(self::$printed['grid_styles'])) {
+            self::$printed['grid_styles'] = true;
+            $css .= self::grid_css();
+        }
+        return $css === '' ? '' : '<style>' . $css . "\n        </style>";
+    }
+
+    /** The strip, card and scroller rules (2.0.1's, the 1.82.0 grid's rules taken out). */
+    private static function base_css() {
+        return '
         .murvc-coaches{--cc-blue:var(--wp--preset--color--accent-2,#1f4e9c);--cc-red:var(--wp--preset--color--accent-1,#c8102e);--cc-navy:var(--wp--preset--color--accent-3,#0f2a52);--cc-muted:var(--wp--preset--color--accent-4,#5b6474);--cc-bg:var(--wp--preset--color--accent-5,#f3f5f8);--cc-border:var(--wp--preset--color--accent-6,#d9dee6);--cc-tint-red:#fbe9ec;--cc-tint-blue:#e8eef8;margin:16px 0}
         .murvc-coaches ul{list-style:none;margin:0;padding:0}
         .murvc-coach-strip{overflow-x:auto;scroll-snap-type:x mandatory;overscroll-behavior-x:contain;padding-bottom:6px}
@@ -999,7 +1017,12 @@ class TeamOversight_Coaches_Public {
         .murvc-coaches--loop .murvc-coach-track{animation:murvc-coach-scroll calc(var(--murvc-cards) * 6s) linear infinite}
         .murvc-coaches--loop:hover .murvc-coach-track{animation-play-state:paused}
         .murvc-coaches--loop .murvc-coach-track:has(a:focus-visible){animation:none}
-        @media (prefers-reduced-motion:reduce){.murvc-coaches--loop,.murvc-coaches--loop:has(a:focus-visible){overflow-x:auto;overflow-y:hidden;padding-bottom:6px}.murvc-coaches--loop .murvc-coach-track{animation:none}.murvc-coaches--scroll .murvc-coach-list[aria-hidden=true]{display:none}}
+        @media (prefers-reduced-motion:reduce){.murvc-coaches--loop,.murvc-coaches--loop:has(a:focus-visible){overflow-x:auto;overflow-y:hidden;padding-bottom:6px}.murvc-coaches--loop .murvc-coach-track{animation:none}.murvc-coaches--scroll .murvc-coach-list[aria-hidden=true]{display:none}}';
+    }
+
+    /** The Our coaches wall's rules (2.0.3): only a page with a grid, or the editor's preview, prints them. */
+    private static function grid_css() {
+        return '
         .murvc-coaches--grid{--cw-cols:2;--cw-gap:12px;--cw-radius:14px;--cw-text:#3a4352;--cw-line:#6b7890;--cw-title:var(--title-font,"Raleway",arial,helvetica,sans-serif);--cw-wall:min(1216px,calc(100vw - 81px));margin:20px 0 40px}
         @media (min-width:600px){.murvc-coaches--grid{--cw-gap:16px}}
         @media (min-width:700px){.murvc-coaches--grid{--cw-cols:3}}
@@ -1072,7 +1095,7 @@ class TeamOversight_Coaches_Public {
         .murvc-coaches--grid .murvc-cw-more[open]>summary svg{transform:rotate(90deg)}
         .murvc-coaches--grid .murvc-cw-more[open]>summary:focus-visible{outline:3px solid var(--cc-blue);outline-offset:2px}
         .murvc-coaches--grid.murvc-cw-js .murvc-cw-more{display:none}
-        .murvc-coaches--grid:not(.murvc-cw-js) .murvc-cw-tile:target,.murvc-coaches--grid .murvc-cw-row:target{outline:3px solid var(--cc-blue);outline-offset:3px}
+        .murvc-coaches--grid:not(.murvc-cw-js) .murvc-cw-tile:target,.murvc-coaches--grid .murvc-cw-tile:not(.murvc-cw-tile--more):target,.murvc-coaches--grid .murvc-cw-row:target{outline:3px solid var(--cc-blue);outline-offset:3px}
         .murvc-coaches--grid.murvc-cw-js .murvc-cw-tile--more:hover{box-shadow:0 12px 28px rgba(15,42,82,.16);transform:translateY(-3px)}
         .murvc-coaches--grid.murvc-cw-js .murvc-cw-tile--more:hover .murvc-cw-photo img{transform:scale(1.04)}
         .murvc-coaches--grid.murvc-cw-js .murvc-cw-tile--more:hover .murvc-cw-open svg{transform:translateX(3px)}
@@ -1089,7 +1112,7 @@ class TeamOversight_Coaches_Public {
         @media (min-width:960px){body.no-sidebar .murvc-coaches--wide .murvc-cw-tile:has(.murvc-cw-more[open]){grid-template-columns:minmax(0,1fr) minmax(0,3fr)}}
         @supports selector(::details-content){@media (max-width:599px){.murvc-coaches--grid:not(.murvc-cw-js) .murvc-cw-tile:target .murvc-cw-photo{width:calc((100% - (var(--cw-cols) - 1) * var(--cw-gap)) / var(--cw-cols));margin:16px 0 0 16px;border-radius:12px}}@media (min-width:960px){body.no-sidebar .murvc-coaches--wide:not(.murvc-cw-js) .murvc-cw-tile:target{grid-template-columns:minmax(0,1fr) minmax(0,3fr)}}}
         .murvc-coaches--grid .murvc-cw-panel{margin:14px 0 0;font-size:15.5px;line-height:1.6;color:var(--cw-text)}
-        .murvc-coaches--grid .murvc-cw-panel p{margin:0 0 12px}
+        .murvc-coaches--grid .murvc-cw-panel p{margin:0 0 12px;font-size:inherit;line-height:inherit}
         .murvc-coaches--grid .murvc-cw-panel .murvc-cw-label{clear:none;margin:18px 0 8px;padding:0;font-family:inherit;font-size:12px;font-weight:700;line-height:1.3;letter-spacing:.08em;text-transform:uppercase;color:var(--cc-muted)}
         .murvc-coaches--grid .murvc-cw-highlights{margin:0 0 14px;padding:0;list-style:none}
         .murvc-coaches--grid .murvc-cw-highlights li{position:relative;margin:0 0 8px;padding:0 0 0 22px}
@@ -1154,8 +1177,7 @@ class TeamOversight_Coaches_Public {
             .murvc-coaches--grid.murvc-cw-js .murvc-cw-tile--more:hover,.murvc-coaches--grid.murvc-cw-js .murvc-cw-tile--more:hover .murvc-cw-photo img,.murvc-coaches--grid.murvc-cw-js .murvc-cw-tile--more:hover .murvc-cw-open svg{transform:none}
             .murvc-coaches--grid .murvc-cw-sheet[open],.murvc-coaches--grid .murvc-cw-sheet::backdrop{animation:none}
         }
-        @media (forced-colors:active){.murvc-coaches--grid .murvc-cw-filters button[aria-pressed=true]{border-width:3px;text-decoration:underline}.murvc-coaches--grid .murvc-cw-tile,.murvc-coaches--grid .murvc-cw-row,.murvc-coaches--grid .murvc-cw-sheet{border:2px solid CanvasText}.murvc-coaches--grid .murvc-cw-dot,.murvc-coaches--grid .murvc-cw-role+.murvc-cw-role::before{forced-color-adjust:none;background:CanvasText}.murvc-coaches--grid .murvc-cw-pick select{-webkit-appearance:auto;appearance:auto;background-image:none;padding-right:14px}}
-        </style>';
+        @media (forced-colors:active){.murvc-coaches--grid .murvc-cw-filters button[aria-pressed=true]{border-width:3px;text-decoration:underline}.murvc-coaches--grid .murvc-cw-tile,.murvc-coaches--grid .murvc-cw-row,.murvc-coaches--grid .murvc-cw-sheet{border:2px solid CanvasText}.murvc-coaches--grid .murvc-cw-dot,.murvc-coaches--grid .murvc-cw-role+.murvc-cw-role::before{forced-color-adjust:none;background:CanvasText}.murvc-coaches--grid .murvc-cw-pick select{-webkit-appearance:auto;appearance:auto;background-image:none;padding-right:14px}}';
     }
 
     /**
@@ -1178,8 +1200,8 @@ class TeamOversight_Coaches_Public {
      *    dialog.murvc-cw-sheet (named by its h2), filled from the tile (the
      *    photo with sizes for the sheet, the roles, chips, intro and the
      *    details' panel), with Close (x and a button), Previous and Next
-     *    (Full tiles shown on screen, in screen order; Name only rows have no
-     *    Read more, so they are skipped). It shows each tile's
+     *    (the tiles with Read more shown on screen, in screen order; a tile
+     *    with only an intro and a Name only row are skipped). It shows each tile's
      *    button.murvc-cw-open and hides the details (.murvc-cw-js). Opening
      *    from a tile adds #coach-<id> to the history, so Back closes it;
      *    Previous and Next replace it; closing goes back (then lines the
@@ -1191,8 +1213,13 @@ class TeamOversight_Coaches_Public {
      *    it; the backdrop closes it only when pressed and released outside.
      *  - A #coach-<id> address, on load and on hashchange, opens that coach
      *    (back on All first if a filter hid it); without the sheet it opens
-     *    the details in place and scrolls to the tile. It is never read as a
-     *    filter key (the key pattern has no hyphen).
+     *    the details in place and scrolls to the tile. A coach with no Read
+     *    more closes any open sheet, and when the address came from another
+     *    coach's (Back to where the visitor arrived) nothing else moves. It
+     *    is never read as a filter key (the key pattern has no hyphen).
+     *  One grid per page: coach ids repeat across grids, so a #coach-<id>
+     *  address always finds the first; a program grid is the same wall and
+     *  belongs on a page without the Our coaches grid.
      */
     private static function filter_script() {
         if (!empty(self::$printed['script'])) {
@@ -1482,16 +1509,20 @@ class TeamOversight_Coaches_Public {
 
             // A #coach-<id> address (a strip card link, Back or Forward) opens that coach; a program key (#academy) picks
             // that program, unless the address is only going back from a coach (closing the sheet), which keeps the
-            // filter the visitor chose; any other address closes the sheet.
+            // filter the visitor chose; any other address closes the sheet. So does a coach with no Read more (a tile
+            // with only an intro, a Name only row): coming to one from the address of another coach (Back to where
+            // the visitor arrived) leaves the filter, the focus and the scroll where they are.
             function sync(e) {
                 walls.forEach(function (w) { if (w.settled) { w.settled(); } });
                 var m = HASH.exec(location.hash), key = location.hash.slice(1), el = m ? doc.getElementById("coach-" + m[1]) : null, li = el ? el.closest(".murvc-cw-item") : null, owner = null;
                 walls.forEach(function (w) { if (li && w.root.contains(li)) { owner = w; } });
-                walls.forEach(function (w) { if (w !== owner && w.dlg && w.dlg.open) { w.quiet = true; w.dlg.close(); } });
+                var can = !!(owner && owner.show && li.querySelector(".murvc-cw-open"));
+                walls.forEach(function (w) { if ((w !== owner || !can) && w.dlg && w.dlg.open) { w.quiet = true; w.dlg.close(); } });
                 if (!owner) {
                     if (e && !m && KEY.test(key) && !coachUrl(e.oldURL)) { walls.forEach(function (w) { if (w.has(key)) { w.pick(key); } }); }
                     return false;
                 }
+                if (!can && e && coachUrl(e.oldURL)) { return false; }
                 if (li.hidden) { owner.pick("all"); }
                 if (owner.show && owner.show(li, false)) {
                     // Reached by a link on this page or by Forward: the browser added the entry, so closing goes back to it.

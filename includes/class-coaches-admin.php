@@ -1518,7 +1518,7 @@ class TeamOversight_Coaches_Admin {
             echo '<li>' . self::h($problem) . '</li>';
         }
         echo '</ul></div>';
-        echo TeamOversight_Coaches_Public::styles();
+        echo TeamOversight_Coaches_Public::styles(true);
         echo '<h3 class="mc-preview-label">On program pages</h3>';
         echo '<p class="mc-muted" id="mc-preview-strip-note">' . self::h($cards['strip'] !== '' ? 'As on the ' . $cards['label'] . ' strip.' : $none) . '</p>';
         echo '<div class="murvc-coaches murvc-coaches--strip" id="mc-preview-strip-box"' . ($cards['strip'] === '' ? ' hidden' : '') . '><div class="murvc-coach-strip"><ul class="murvc-coach-list" id="mc-preview-strip">' . $cards['strip'] . '</ul></div></div>';
@@ -2051,7 +2051,7 @@ class TeamOversight_Coaches_Admin {
             .murvc-coaches-admin .mc-scroll { overflow-x: auto; }
             .murvc-coaches-admin table.widefat td, .murvc-coaches-admin table.widefat th { vertical-align: top; }
             .murvc-coaches-admin .mc-box { background: #fff; border: 1px solid #c3c4c7; padding: 10px 14px; margin: 14px 0; box-sizing: border-box; }
-            .murvc-coaches-admin .mc-box h2 { margin: 4px 0 8px; font-size: 1.15em; }
+            .murvc-coaches-admin .mc-box > h2 { margin: 4px 0 8px; font-size: 1.15em; }
             .murvc-coaches-admin details.mc-box > summary { cursor: pointer; font-weight: 600; }
             .murvc-coaches-admin .mc-howto h3 { margin: 16px 0 4px; font-size: 1em; }
             .murvc-coaches-admin dl.mc-text dt { font-weight: 600; margin-top: 8px; }
