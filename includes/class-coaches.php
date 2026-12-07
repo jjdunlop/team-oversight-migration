@@ -1556,6 +1556,11 @@ class TeamOversight_Coaches {
         foreach (array('public_name', 'intro', 'bio', 'accreditation', 'accreditation_other', 'playing_background', 'display_mode', 'consent_method', 'consent_scope', 'consent_date', 'guardian_date') as $key) {
             $f[$key] = isset($row->$key) && $row->$key !== null ? (string) $row->$key : $f[$key];
         }
+        // 2.0.1: a stored other (or any value not a VA level) is no VA level, as the form and clean_fields()
+        // read it, so saving a profile from before 2.0.1 with nothing changed stays Nothing changed (or a check).
+        if (!array_key_exists($f['accreditation'], self::VA_LEVELS)) {
+            $f['accreditation'] = '';
+        }
         $f['highlights'] = self::highlights_of($row);
         $roles = json_decode((string) $row->program_roles, true);
         $f['program_roles'] = array();

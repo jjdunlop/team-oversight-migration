@@ -58,6 +58,8 @@ class TeamOversight_Coaches_Admin {
     const ACTION = 'murvc_coaches';
     /** The editor's live card preview (1.82.0): its AJAX action (wp_ajax_<this>) and its nonce action. */
     const PREVIEW_ACTION = 'murvc_coaches_preview';
+    // 2.0.1: posted as 2 by the editor from 2.0.1, beside the Accreditation list (posted_fields()).
+    const ACCREDITATION_FORM = 'accreditation_form';
     /** The buttons (the posted do): those of 1.81.0, and purge (Refresh coach pages now) from 1.82.0. */
     const DO_ACTIONS = array('save', 'hide', 'bulk', 'programs', 'purge', 'editor_add', 'editor_remove', 'editor_readd', 'editor_lost_ok');
     /** The Editors box: administrators only (manage_options and promote_users). */
@@ -586,12 +588,18 @@ class TeamOversight_Coaches_Admin {
         $photo = $photo === null ? 0 : $photo;
         $cleared = self::posted_id($data, 'photo_cleared');
         $cleared = $cleared === null ? 0 : $cleared;
+        // 2.0.1: a page drawn before 2.0.1 has no ACCREDITATION_FORM field and always posts its Other text box,
+        // hidden unless Other was chosen; that page dropped the text for any other choice, so it still does.
+        $other = $text('accreditation_other');
+        if ((!isset($data[self::ACCREDITATION_FORM]) || $data[self::ACCREDITATION_FORM] !== '2') && $key('accreditation') !== 'other') {
+            $other = '';
+        }
         return array(
             'public_name' => $text('public_name'),
             'intro' => $text('intro'),
             'bio' => isset($data['bio']) && is_string($data['bio']) ? sanitize_textarea_field($data['bio']) : '',
             'accreditation' => $key('accreditation'),
-            'accreditation_other' => $text('accreditation_other'),
+            'accreditation_other' => $other,
             'highlights' => array_slice($highlights, 0, TeamOversight_Coaches::HIGHLIGHTS),
             'playing_background' => $text('playing_background'),
             'program_roles' => $roles,
@@ -1219,8 +1227,9 @@ class TeamOversight_Coaches_Admin {
         // before 2.0.1 with Other (no VA level then) opens with the list on Not set and its text in Other.
         $va = array_key_exists((string) $v['accreditation'], TeamOversight_Coaches::VA_LEVELS) ? (string) $v['accreditation'] : '';
         self::field_row('Accreditation', 'mc-accreditation',
-            '<select id="mc-accreditation" name="accreditation">' . self::options(TeamOversight_Coaches::VA_LEVELS, $va, 'Not set (no chip shows)') . '</select>',
-            'Their Volleyball Australia level, shown on the card as a chip (VA Level 3 National). Optional: if they answered none, leave it as Not set.');
+            '<select id="mc-accreditation" name="accreditation">' . self::options(TeamOversight_Coaches::VA_LEVELS, $va, 'Not set (no VA chip)') . '</select>'
+                . '<input type="hidden" name="' . esc_attr(self::ACCREDITATION_FORM) . '" value="2">',
+            'Their Volleyball Australia level, shown on the card as a chip (VA Level 3 National). Optional: if they have no VA level, leave it as Not set.');
 
         self::field_row('Other accreditation', 'mc-accreditation-other-text',
             '<input type="text" class="regular-text" id="mc-accreditation-other-text" name="accreditation_other" value="' . esc_attr($v['accreditation_other']) . '" placeholder="e.g. FIVB Level 2">',
@@ -2097,8 +2106,8 @@ class TeamOversight_Coaches_Admin {
     }
 
     /**
-     * The editor's script: one send per form, the counters, Other's text
-     * box, the live card preview and the media picker. Values and
+     * The editor's script: one send per form, the counters, the live card
+     * preview and the media picker. Values and
      * textContent only, except the preview's cards: ajax_preview() answers
      * with the plugin's own escaped render_card() HTML, which is parsed
      * with DOMParser, has any script element dropped and is adopted node by
