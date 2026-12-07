@@ -464,7 +464,7 @@ class TeamOversight_Email_Copies {
             return '';
         }
         if (preg_match('/^.{' . self::NAME_MAX . '}/us', $name, $m) === 1 && $m[0] !== $name) {
-            $name = rtrim($m[0], " -'");
+            $name = (string) preg_replace('/[ \'\x{2019}-]+$/u', '', $m[0]);
         }
         return $name;
     }
