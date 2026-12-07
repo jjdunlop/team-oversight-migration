@@ -954,8 +954,9 @@ class TeamOversight_Coaches_Public {
      * lists widen to --cw-wall (at most 1216px) around the content
      * column's centre; the bar keeps the column. The select shows under
      * 700px, the buttons from 700px (an unpressed button's border is
-     * #6b7890, 3:1). A tile's intro shows from 600px (two lines) and, on a
-     * tile with Read more, not on phones. The sheet (dialog.murvc-cw-sheet,
+     * #6b7890, 3:1). A tile's intro shows from 600px: on a tile with Read
+     * more two lines, or as many as --cw-lines says (the script sets it to
+     * fill the room a tile has, 2.0.4), and not on phones. The sheet (dialog.murvc-cw-sheet,
      * made by the script) fills a phone screen under 760px; under 360px its
      * Previous and Next buttons say only that. Without the script
      * (.murvc-cw-js not set) Read more opens the tile full width in place,
@@ -1080,7 +1081,7 @@ class TeamOversight_Coaches_Public {
         .murvc-coaches--grid .murvc-cw-chips li{max-width:100%;margin:0;padding:3px 9px;border:1px solid var(--cc-border);border-radius:12px;background:#fff;font-size:12px;font-weight:600;line-height:1.35;color:var(--cc-navy)}
         .murvc-coaches--grid .murvc-cw-intro{margin:8px 0 0;font-size:14px;line-height:1.45;color:var(--cc-muted)}
         @media (max-width:599px){.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{display:none}}
-        @media (min-width:600px){.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;overflow:hidden}}
+        @media (min-width:600px){.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:var(--cw-lines,2);line-clamp:var(--cw-lines,2);overflow:hidden}}
         .murvc-coaches--grid .murvc-cw-open,.murvc-coaches--grid .murvc-cw-more>summary{display:inline-flex;align-items:center;gap:6px;align-self:flex-start;min-height:32px;margin:auto 0 0;padding:10px 0 0;border:0;background:none;color:var(--cc-blue);font-size:14px;font-weight:600;line-height:1.3}
         .murvc-coaches--grid .murvc-cw-open[hidden]{display:none}
         .murvc-coaches--grid .murvc-cw-open:hover,.murvc-coaches--grid .murvc-cw-open:focus,.murvc-coaches--grid .murvc-cw-open:active{background:none;color:var(--cc-navy);outline:none}
@@ -1211,6 +1212,13 @@ class TeamOversight_Coaches_Public {
      *    tile's Read more on close; on arrival by link it is put back on the
      *    name if the browser takes it away. The page does not scroll behind
      *    it; the backdrop closes it only when pressed and released outside.
+     *  - More intro where a tile has room (2.0.4): the tiles in a row are as
+     *    tall as the tallest, so a tile with no chips or Also: line has a gap
+     *    above Read more. From 600px, once a frame at most (on load, when the
+     *    fonts are ready, on resize and after a filter), every tile with Read
+     *    more goes back to two lines, then gets --cw-lines (2 plus the whole
+     *    lines its gap holds) on its intro, so the row never grows and the
+     *    last line keeps its ellipsis. The sheet's copy of the intro drops it.
      *  - A #coach-<id> address, on load and on hashchange, opens that coach
      *    (back on All first if a filter hid it); without the sheet it opens
      *    the details in place and scrolls to the tile. A coach with no Read
@@ -1271,9 +1279,36 @@ class TeamOversight_Coaches_Public {
                     li.murvcIndex = i;
                     li.murvcRoles = slice(li.querySelectorAll(".murvc-cw-roles > .murvc-cw-role"));
                 });
+                w.fit = function () { fit(w); };
                 filters(w);
                 if (canSheet) { sheet(w); }
                 walls.push(w);
+            }
+
+            // More of the intro where a tile has room (2.0.4): the tiles in a row are as tall as the tallest, so a tile with
+            // no chips or Also: line has a gap above Read more. From 600px every tile with Read more goes back to two lines
+            // (the CSS default), then each gets the whole lines its gap holds, so the row never grows; the last line keeps its
+            // ellipsis. Below 600px the intro is left for the sheet, and without the sheet nothing changes.
+            var WIDE = window.matchMedia ? window.matchMedia("(min-width: 600px)") : null, fitting = 0;
+            function fit(w) {
+                var found = [];
+                w.items.forEach(function (li) {
+                    var tile = card(li), p = tile.querySelector(".murvc-cw-intro"), b = tile.querySelector(".murvc-cw-open");
+                    if (!p || !b || !tile.classList.contains("murvc-cw-tile--more")) { return; }
+                    p.style.removeProperty("--cw-lines");
+                    if (WIDE && WIDE.matches && !li.hidden && !b.hidden) { found.push({ p: p, b: b }); }
+                });
+                found.forEach(function (x) {
+                    var lh = parseFloat(window.getComputedStyle(x.p).lineHeight), room = x.b.getBoundingClientRect().top - x.p.getBoundingClientRect().bottom;
+                    x.more = lh > 0 && room > 0 ? Math.floor(room / lh + 0.02) : 0;
+                });
+                found.forEach(function (x) { if (x.more > 0) { x.p.style.setProperty("--cw-lines", String(2 + x.more)); } });
+            }
+            // Once a frame at most: on resize, when the fonts and the page have loaded, and after a filter.
+            function refit() {
+                if (fitting) { return; }
+                var run = function () { fitting = 0; walls.forEach(function (w) { w.fit(); }); };
+                fitting = window.requestAnimationFrame ? window.requestAnimationFrame(run) : setTimeout(run, 50);
             }
 
             // The program filter: buttons from 700px, the same choice as a native select below that (kept in step), the
@@ -1321,6 +1356,7 @@ class TeamOversight_Coaches_Public {
                             count.appendChild(doc.createTextNode(": " + words));
                         }
                     }
+                    refit();
                 };
                 bar.addEventListener("click", function (e) {
                     var b = e.target.closest("button[data-filter]");
@@ -1397,7 +1433,7 @@ class TeamOversight_Coaches_Public {
                     });
                     if (intro || panel) {
                         var p = make("div", "murvc-cw-panel");
-                        if (intro) { p.appendChild(intro.cloneNode(true)); }
+                        if (intro) { var ic = intro.cloneNode(true); ic.removeAttribute("style"); p.appendChild(ic); }
                         if (panel) { each(panel.childNodes, function (n) { p.appendChild(n.cloneNode(true)); }); }
                         body.appendChild(p);
                     }
@@ -1552,8 +1588,12 @@ class TeamOversight_Coaches_Public {
             function init() {
                 each(doc.querySelectorAll(".murvc-coaches--grid"), setup);
                 if (!sync()) { settle(); }
+                refit();
+                if (doc.fonts && doc.fonts.ready) { doc.fonts.ready.then(refit); }
             }
             window.addEventListener("hashchange", sync);
+            window.addEventListener("resize", refit);
+            window.addEventListener("load", refit);
             if (doc.readyState === "loading") { doc.addEventListener("DOMContentLoaded", init); } else { init(); }
         })();
         </script>';
