@@ -152,6 +152,7 @@ class TeamOversight_Member_Lookup {
                 $html .= '<tr><th>' . ($i === 0 ? 'Copies to' : '&nbsp;') . '</th><td><a href="mailto:' . esc_attr($row['address']) . '">' . esc_html($row['address']) . '</a>'
                     . ($ts ? ' <span class="murvc-muted">added ' . esc_html(date('j M Y', $ts)) . '</span>' : '')
                     . ($row['why_not'] !== '' ? '<br><span class="murvc-muted">' . esc_html('No copies go: ' . $row['why_not'] . '.') . '</span>' : '')
+                    . (!empty($row['own_account']) ? '<br><span class="murvc-muted">' . esc_html('This address has its own club account too. Copies still go to it.') . '</span>' : '')
                     . '</td></tr>';
             }
             $html .= '</table>';

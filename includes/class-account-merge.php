@@ -589,7 +589,7 @@ class TeamOversight_Account_Merge {
         $kept_profile_year = isset($km['profile_confirmed_year'][0]) ? $km['profile_confirmed_year'][0] : null;
         $special = array('team_history', 'profile_confirmed_year', 'murvc_overdue_last_reminded', '_um_last_login',
             'wc_last_active', 'paying_customer', 'billing_email', 'wc_square_customer_id', 'profile_photo', 'cover_photo',
-            'murvc_vv_confirmed', 'murvc_copy_stopped', self::MERGED_META);
+            'murvc_vv_confirmed', 'murvc_copy_stopped', 'murvc_copy_heads_up', self::MERGED_META);
 
         foreach ($extra_meta as $eid => $em) {
             foreach ($em as $key => $values) {
@@ -699,6 +699,33 @@ class TeamOversight_Account_Merge {
             if (!is_array($old) || count($old) !== count($stopped_union)) {
                 $set['murvc_copy_stopped'] = array(maybe_serialize($stopped_union));
                 $merged['murvc_copy_stopped'] = count($stopped_union) . ' ' . (count($stopped_union) === 1 ? 'address' : 'addresses') . ' that stopped club email copies (combined)';
+            }
+        }
+
+        // 2.0.5: the heads-up history (murvc_copy_heads_up: address hash => when its last heads-up went), every
+        // account's combined, the latest time winning, so a merge never lets an address be greeted again sooner.
+        $heads_up = array();
+        foreach ($sources as $m) {
+            if (empty($m['murvc_copy_heads_up'])) {
+                continue;
+            }
+            $v = maybe_unserialize($m['murvc_copy_heads_up'][0]);
+            foreach (is_array($v) ? $v : array() as $hash => $at) {
+                if (is_string($hash) && preg_match('/^[0-9a-f]{64}$/D', $hash) === 1 && is_numeric($at) && intval($at) > 0
+                    && (!isset($heads_up[$hash]) || intval($at) > $heads_up[$hash])) {
+                    $heads_up[$hash] = intval($at);
+                }
+            }
+        }
+        if (!empty($heads_up)) {
+            ksort($heads_up);
+            $old = isset($km['murvc_copy_heads_up'][0]) ? maybe_unserialize($km['murvc_copy_heads_up'][0]) : array();
+            if (is_array($old)) {
+                ksort($old);
+            }
+            if ($old !== $heads_up) {
+                $set['murvc_copy_heads_up'] = array(maybe_serialize($heads_up));
+                $merged['murvc_copy_heads_up'] = 'heads-up history for ' . count($heads_up) . ' copy ' . (count($heads_up) === 1 ? 'address' : 'addresses') . ' (combined)';
             }
         }
 

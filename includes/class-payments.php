@@ -664,9 +664,15 @@ class TeamOversight_Payments {
             list($cards, $totals) = self::fee_cards($person['invoices']);
             list($subject, $email) = self::render_reminder_email($person, $cards, $totals, $checklist_url);
 
-            // 2.0.5: the member's extra addresses get copies (TeamOversight_Email_Copies).
+            // 2.0.5: the member's extra addresses get copies (TeamOversight_Email_Copies), found from the To
+            // address. get_overdue_people() sends to the account's current email whenever the account exists,
+            // so the copies follow user_id; with the account gone the To is the invoice's old email, which may
+            // be someone else's now, so no copies then.
             $headers = self::get_email_headers();
-            $headers[] = TeamOversight_Email_Copies::member_header();
+            $account = get_userdata(intval($person['user_id']));
+            if ($account && strcasecmp(trim((string) $account->user_email), trim((string) $person['email'])) === 0) {
+                $headers[] = TeamOversight_Email_Copies::member_header();
+            }
             if (TeamOversight_Email::send($person['email'], $subject, $email, $headers)) {
                 update_user_meta($person['user_id'], self::REMINDER_META, time());
                 $report['sent']++;

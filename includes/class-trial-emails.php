@@ -443,9 +443,13 @@ class TeamOversight_Trial_Emails {
 
         $vars = self::get_vars($application);
         list($subject, $email) = self::render($event, $vars);
-        // 2.0.5: the applicant's extra addresses get copies (TeamOversight_Email_Copies).
+        // 2.0.5: the applicant's extra addresses get copies (TeamOversight_Email_Copies), found from the To
+        // address: only when it is the application's account's own email, so an application with no account
+        // (or a deleted one) never copies whoever has its email now.
         $headers = self::get_headers();
-        $headers[] = TeamOversight_Email_Copies::member_header();
+        if ($user) {
+            $headers[] = TeamOversight_Email_Copies::member_header();
+        }
         $sent = TeamOversight_Email::send($to, $subject, $email, $headers);
 
         TeamOversight_Log::add(

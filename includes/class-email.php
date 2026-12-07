@@ -63,6 +63,17 @@ class TeamOversight_Email {
     const COPY_NOTE_MARK = '<!--murvc-copy-note-->';
 
     /**
+     * The footer's stop line, by render()'s unsubscribe_for: the question,
+     * then the link's words. news (1.97.0): the person's club news
+     * unsubscribe; copy (2.0.5): a club news copy to an extra address,
+     * whose link stops the copies to that address.
+     */
+    const UNSUBSCRIBE_WORDS = array(
+        'news' => array('Don\'t want club news emails?', 'Unsubscribe'),
+        'copy' => array('Don\'t want these copies?', 'Stop these copies'),
+    );
+
+    /**
      * A block token on a line of its own: {fees}, {details}, {button} or
      * {button:Label}, and (1.76.0, the offer emails) {offer}, {terms},
      * {next_steps} and {extras} (the one extra training / extra games line).
@@ -105,6 +116,10 @@ class TeamOversight_Email {
      *  unsubscribe_url (1.97.0, club news only) the person's unsubscribe
      *            page, offered after the why line in the footer. '' (the
      *            default) = none.
+     *  unsubscribe_for (2.0.5) the words of that footer line: 'news' (the
+     *            default, "Don't want club news emails? Unsubscribe") or
+     *            'copy' ("Don't want these copies? Stop these copies", a
+     *            club news copy to an extra address: UNSUBSCRIBE_WORDS).
      * With neither image nor unsubscribe_url the email is byte for byte what
      * it was before 1.97.0 apart from COPY_NOTE_MARK, the HTML comment 2.0.5
      * prints above the heading (test-mailouts.php checks it).
@@ -121,6 +136,7 @@ class TeamOversight_Email {
             'why' => '',
             'image' => null,
             'unsubscribe_url' => '',
+            'unsubscribe_for' => 'news',
             'link_buttons' => false,
         ));
         $vars = self::plain_vars($args['vars']);
@@ -144,9 +160,10 @@ class TeamOversight_Email {
         // sending hook find this message and no other.
         $id = wp_generate_uuid4();
         $unsubscribe = is_string($args['unsubscribe_url']) ? trim($args['unsubscribe_url']) : '';
+        $unsubscribe_for = $args['unsubscribe_for'] === 'copy' ? 'copy' : 'news';
         return array(
-            'html' => self::layout($args['program'], $heading, implode("\n", $html_parts), $preheader, $args['why'], $id, $args['image'], $unsubscribe),
-            'text' => self::text_layout($args['program'], $heading, $text_parts, $args['why'], $unsubscribe),
+            'html' => self::layout($args['program'], $heading, implode("\n", $html_parts), $preheader, $args['why'], $id, $args['image'], $unsubscribe, $unsubscribe_for),
+            'text' => self::text_layout($args['program'], $heading, $text_parts, $args['why'], $unsubscribe, $unsubscribe_for),
             'id' => $id,
         );
     }
@@ -456,10 +473,12 @@ class TeamOversight_Email {
      *
      * 2.0.5 (club request, 7 Dec 2026): a sender that adds the header
      * X-MURVC-Copies: member asks for copies. The header is always taken
-     * out; after the email itself, each extra address on the account of
-     * each To address gets its own copy (TeamOversight_Email_Copies::
-     * send_copies()), whether or not the email itself went. Copies never
-     * change what this returns.
+     * out. Only once the email itself went (wp_mail() said so), each extra
+     * address on the account of each To address gets its own copy
+     * (TeamOversight_Email_Copies::send_copies()). A failed or thrown send
+     * makes no copy, because senders retry a failed send (the offer outbox,
+     * the daily fee reminder, the league outbox) and each retry would copy
+     * again. Copies never change what this returns.
      */
     public static function send($to, $subject, $email, $headers = array()) {
         $headers = (array) $headers;
@@ -468,12 +487,9 @@ class TeamOversight_Email {
             $copies = TeamOversight_Email_Copies::wants_copies($headers);
             $headers = TeamOversight_Email_Copies::strip_header($headers);
         }
-        try {
-            $sent = self::send_one($to, $subject, $email, $headers);
-        } finally {
-            if ($copies) {
-                TeamOversight_Email_Copies::send_copies($to, (string) $subject, (array) $email, $headers);
-            }
+        $sent = self::send_one($to, $subject, $email, $headers);
+        if ($sent && $copies) {
+            TeamOversight_Email_Copies::send_copies($to, (string) $subject, (array) $email, $headers);
         }
         return $sent;
     }
@@ -578,13 +594,14 @@ class TeamOversight_Email {
      * Member runs wp_kses_decode_entities() over the whole email, which
      * turns those into stray bytes. The characters themselves are used.
      */
-    private static function layout($program, $heading, $body_html, $preheader, $why, $id, $image = null, $unsubscribe_url = '') {
+    private static function layout($program, $heading, $body_html, $preheader, $why, $id, $image = null, $unsubscribe_url = '', $unsubscribe_for = 'news') {
         $f = self::FONT;
         // 1.97.0 (club mailouts): both '' unless a mailout passes them, so every other email is as before.
         $image_html = self::image_html($image);
         $unsubscribe_html = '';
         if (is_string($unsubscribe_url) && $unsubscribe_url !== '' && esc_url($unsubscribe_url) !== '') {
-            $unsubscribe_html = '<br>Don\'t want club news emails? <a href="' . esc_url($unsubscribe_url) . '" style="color:' . self::MUTED . ';text-decoration:underline;">Unsubscribe</a>';
+            $words = self::UNSUBSCRIBE_WORDS[$unsubscribe_for === 'copy' ? 'copy' : 'news'];
+            $unsubscribe_html = '<br>' . $words[0] . ' <a href="' . esc_url($unsubscribe_url) . '" style="color:' . self::MUTED . ';text-decoration:underline;">' . $words[1] . '</a>';
         }
         $home = esc_url(home_url('/'));
         $site = esc_html(preg_replace('~^https?://~', '', untrailingslashit(home_url())));
@@ -664,16 +681,17 @@ class TeamOversight_Email {
     }
 
     /** The plain-text version: the same words, blocks as short text (a mailout's picture is left out). */
-    private static function text_layout($program, $heading, $parts, $why, $unsubscribe_url = '') {
+    private static function text_layout($program, $heading, $parts, $why, $unsubscribe_url = '', $unsubscribe_for = 'news') {
         $lines = array();
         if ($program !== '') {
             $lines[] = function_exists('mb_strtoupper') ? mb_strtoupper($program, 'UTF-8') : strtoupper($program);
         }
         $lines[] = $heading;
+        $words = self::UNSUBSCRIBE_WORDS[$unsubscribe_for === 'copy' ? 'copy' : 'news'];
         return implode("\n", $lines) . "\n\n" . implode("\n\n", $parts)
             . "\n\n--\nQuestions? Just reply to this email.\n" . self::CLUB_NAME . "\n" . home_url('/')
             . ($why !== '' ? "\n" . $why : '')
-            . ((is_string($unsubscribe_url) && $unsubscribe_url !== '') ? "\nDon't want club news emails? Unsubscribe: " . $unsubscribe_url : '');
+            . ((is_string($unsubscribe_url) && $unsubscribe_url !== '') ? "\n" . $words[0] . ' ' . $words[1] . ': ' . $unsubscribe_url : '');
     }
 
     // ------------------------------------------------------------------

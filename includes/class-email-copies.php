@@ -21,16 +21,23 @@ if (!defined('ABSPATH')) {
  * The rules:
  *  - Copies are opt-in per sender: a sender adds the header
  *    X-MURVC-Copies: member to what it passes to TeamOversight_Email::send(),
- *    which always strips it and then sends one copy per address
- *    (send_copies()). Without the header nothing is copied.
+ *    which always strips it and, only once the email itself went, sends one
+ *    copy per address (send_copies()). Without the header nothing is copied.
  *  - Each copy is its own email, to that one address only: never Cc or Bcc,
  *    and the member's own address isn't in its headers.
- *  - A copy never goes to an address in the same send's To, or to any
- *    account's own email (that account gets its own mail).
+ *  - A copy never goes to an address that gets the same send (its To, Cc or
+ *    Bcc). An address that is another account's own email does get copies
+ *    (club decision, 7 Dec 2026: a parent with their own account still gets
+ *    copies of their child's emails).
  *  - Every copy carries a note at the top and a stop link (also as
  *    List-Unsubscribe). A stop takes the address off the account and
  *    remembers it (STOPPED_META), so the member can't add it back; an
  *    administrator can allow it again from Member Lookup.
+ *  - The heads-up to a new address is limited (the sign-up form is open to
+ *    anyone): see heads_up_hold(). One held back is logged; the address
+ *    still gets copies, each with its note and stop link.
+ *  - Names shown to the extra address (the heads-up, the note, the stop
+ *    page) come from safe_name(), so they can't carry link-like text.
  *  - Club mailouts don't use the header: their copies are their own
  *    recipient rows (TeamOversight_Mailouts).
  *
@@ -56,6 +63,31 @@ class TeamOversight_Email_Copies {
     /** The heads-up to a new address: one single cron event per account and address, about a minute later. */
     const HEADS_UP_HOOK = 'murvc_copy_heads_up';
     const HEADS_UP_DELAY = 60;
+    /**
+     * The account's heads-up history: sha256 of the lower-cased address =>
+     * when its last heads-up went (unix time). Kept when the address is
+     * removed, so taking it off and adding it back sends nothing new; an
+     * entry older than HEADS_UP_SAME_DAYS limits nothing and is dropped.
+     */
+    const HEADS_UP_META = 'murvc_copy_heads_up';
+    /** Site-wide, per address: a transient named this + the first 40 hex of sha256(address), holding its send times. */
+    const HEADS_UP_SEEN_PREFIX = 'murvc_cphu_';
+    /** The limits (heads_up_hold()). */
+    const HEADS_UP_SAME_DAYS = 90;
+    const HEADS_UP_ACCOUNT_DAY = 4;
+    const HEADS_UP_ADDRESS_DAY = 1;
+    const HEADS_UP_ADDRESS_MONTH = 3;
+    const HEADS_UP_MONTH_DAYS = 30;
+    const HEADS_UP_HELD_WORDS = array(
+        'not_approved' => 'the account isn\'t approved yet',
+        'same_address' => 'this account sent it one in the last 90 days',
+        'account_day' => 'this account sent 4 in the last 24 hours',
+        'address_day' => 'the address had one in the last 24 hours',
+        'address_month' => 'the address had 3 in the last 30 days',
+    );
+    /** safe_name(): at most this many characters, and the words used when no name is safe. */
+    const NAME_MAX = 40;
+    const NO_NAME = 'A club member';
     const ADDRESS_MAX = 100;
     const VIA = array('link', 'one_click');
 
@@ -324,18 +356,31 @@ class TeamOversight_Email_Copies {
         return $out;
     }
 
-    /** Which of these addresses are some account's own email (lower-cased => true). */
-    public static function account_emails(array $addresses) {
+    /**
+     * Which of these addresses are some account's own email: lower-cased
+     * address => that account's id (the lowest id if two share it). Such an
+     * address still gets copies (club decision, 7 Dec 2026); the mailouts
+     * use this to leave out a copy whose address gets the mailout itself.
+     */
+    public static function account_ids(array $addresses) {
         global $wpdb;
         $list = array_values(array_unique(array_filter(array_map(array(__CLASS__, 'normalise'), $addresses), 'strlen')));
         $out = array();
         foreach (array_chunk($list, 200) as $chunk) {
             $in = implode(',', array_fill(0, count($chunk), '%s'));
-            foreach ((array) $wpdb->get_col($wpdb->prepare("SELECT user_email FROM {$wpdb->users} WHERE user_email IN ($in)", $chunk)) as $email) {
-                $out[self::normalise($email)] = true;
+            foreach ((array) $wpdb->get_results($wpdb->prepare("SELECT ID, user_email FROM {$wpdb->users} WHERE user_email IN ($in) ORDER BY ID", $chunk)) as $row) {
+                $email = self::normalise($row->user_email);
+                if (!isset($out[$email])) {
+                    $out[$email] = intval($row->ID);
+                }
             }
         }
         return $out;
+    }
+
+    /** Which of these addresses are some account's own email (lower-cased => true): Member Lookup's note. */
+    public static function account_emails(array $addresses) {
+        return array_fill_keys(array_keys(self::account_ids($addresses)), true);
     }
 
     /** Does the header list ask for copies (X-MURVC-Copies: member, any case)? */
@@ -389,32 +434,45 @@ class TeamOversight_Email_Copies {
         return false;
     }
 
-    /** The member's name as the note and the heads-up show it: a plain name, never an address. */
-    public static function member_name($user_id) {
+    /**
+     * The member's name as the extra address sees it (the heads-up's subject
+     * and body, the copy note, the stop page): the display name when it
+     * holds only letters (any script), spaces, hyphens and apostrophes;
+     * else the first and last name when they do; else NO_NAME. Anything
+     * else in a name (dots, digits, @, slashes, colons) could make it read
+     * as a link, and the sign-up form is open to anyone. At most NAME_MAX
+     * characters.
+     */
+    public static function safe_name($user_id) {
         $user = intval($user_id) > 0 ? get_userdata(intval($user_id)) : false;
-        $name = $user ? TeamOversight_Email::plain_name($user->display_name, 60) : '';
-        if ($name === '' && $user) {
-            $name = TeamOversight_Email::plain_name(trim(get_user_meta($user->ID, 'first_name', true) . ' ' . get_user_meta($user->ID, 'last_name', true)), 60);
+        if (!$user) {
+            return self::NO_NAME;
         }
-        return $name !== '' ? $name : 'A member';
+        $name = self::name_or_blank($user->display_name);
+        if ($name === '') {
+            $first = get_user_meta($user->ID, 'first_name', true);
+            $last = get_user_meta($user->ID, 'last_name', true);
+            $name = self::name_or_blank((is_scalar($first) ? (string) $first : '') . ' ' . (is_scalar($last) ? (string) $last : ''));
+        }
+        return $name !== '' ? $name : self::NO_NAME;
     }
 
-    /** The member's first name for the stop page ('' when there is no plain one). */
-    private static function member_first($user_id) {
-        $user_id = intval($user_id);
-        if ($user_id <= 0) {
+    /** safe_name()'s rule for one piece of text: the name, cut to NAME_MAX, or '' when it holds anything but letters, spaces, hyphens and apostrophes. */
+    private static function name_or_blank($text) {
+        $name = trim((string) preg_replace('/\s+/u', ' ', TeamOversight_Email::decode(is_scalar($text) ? (string) $text : '')));
+        if ($name === '' || preg_match('/^[\p{L}\p{M} \'\x{2019}-]+$/uD', $name) !== 1 || preg_match('/\p{L}/u', $name) !== 1) {
             return '';
         }
-        $given = TeamOversight_Email::preferred_given($user_id);
-        if ($given !== '') {
-            return $given;
+        if (preg_match('/^.{' . self::NAME_MAX . '}/us', $name, $m) === 1 && $m[0] !== $name) {
+            $name = rtrim($m[0], " -'");
         }
-        $first = TeamOversight_Email::plain_name(get_user_meta($user_id, 'first_name', true));
-        if ($first !== '') {
-            return $first;
-        }
-        $name = self::member_name($user_id);
-        return $name !== 'A member' ? (string) strtok($name, ' ') : '';
+        return $name;
+    }
+
+    /** The first word of safe_name(), for the stop page ('' when no name is safe). */
+    private static function safe_first($user_id) {
+        $name = self::safe_name($user_id);
+        return $name === self::NO_NAME ? '' : (string) strtok($name, ' ');
     }
 
     /** An address for a log line: p***@e***.test. */
@@ -645,13 +703,21 @@ class TeamOversight_Email_Copies {
 
     /**
      * The cron event: send the heads-up while the address is still on the
-     * account and isn't some account's own email (it would get no copies).
-     * Returns true when it went.
+     * account (addresses(): never a stopped address or the account's own
+     * email) and no limit holds it back (heads_up_hold(); one held back is
+     * logged, and the address still gets copies, each with its note and
+     * stop link). An address that is another account's own email gets one
+     * too (club decision, 7 Dec 2026). Returns true when it went.
      */
     public static function deliver_heads_up($user_id, $address) {
         $uid = intval($user_id);
         $address = self::normalise($address);
-        if ($uid <= 0 || !in_array($address, self::addresses($uid), true) || self::account_emails(array($address))) {
+        if ($uid <= 0 || $address === '' || !in_array($address, self::addresses($uid), true)) {
+            return false;
+        }
+        $held = self::heads_up_hold($uid, $address);
+        if ($held !== '') {
+            TeamOversight_Log::add(self::LOG_TYPE, 'Heads-up about copies to ' . self::mask($address) . ' held back (' . self::HEADS_UP_HELD_WORDS[$held] . '); its copies still carry the note and the stop link', array('user_id' => $uid));
             return false;
         }
         try {
@@ -660,14 +726,111 @@ class TeamOversight_Email_Copies {
         } catch (\Throwable $e) {
             $sent = false;
         }
+        if ($sent) {
+            self::note_heads_up($uid, $address);
+        }
         TeamOversight_Log::add(self::LOG_TYPE, 'Heads-up about copies ' . ($sent ? 'sent to ' : 'to ') . self::mask($address) . ($sent ? '' : ' NOT delivered, check the site\'s mail setup'), array('user_id' => $uid));
         return $sent;
+    }
+
+    /**
+     * Why a heads-up from this account to this address must wait ('' = it
+     * can go; else a key of HEADS_UP_HELD_WORDS). Against abuse of the open
+     * sign-up form: the account's Ultimate Member account_status is set and
+     * isn't approved; this account sent this address one in the last
+     * HEADS_UP_SAME_DAYS days; this account sent HEADS_UP_ACCOUNT_DAY in the
+     * last 24 hours; site-wide, the address had HEADS_UP_ADDRESS_DAY in the
+     * last 24 hours or HEADS_UP_ADDRESS_MONTH in the last 30 days.
+     */
+    public static function heads_up_hold($user_id, $address, $now = null) {
+        $uid = intval($user_id);
+        $address = self::normalise($address);
+        $now = $now === null ? time() : intval($now);
+        $status = get_user_meta($uid, 'account_status', true);
+        if (is_scalar($status) && (string) $status !== '' && (string) $status !== 'approved') {
+            return 'not_approved';
+        }
+        $history = self::heads_up_history($uid);
+        $hash = hash('sha256', $address);
+        if (isset($history[$hash]) && $now - $history[$hash] < self::HEADS_UP_SAME_DAYS * DAY_IN_SECONDS) {
+            return 'same_address';
+        }
+        $today = 0;
+        foreach ($history as $at) {
+            $today += ($now - $at < DAY_IN_SECONDS) ? 1 : 0;
+        }
+        if ($today >= self::HEADS_UP_ACCOUNT_DAY) {
+            return 'account_day';
+        }
+        $day = 0;
+        $month = 0;
+        foreach (self::heads_up_times($address) as $at) {
+            $day += ($now - $at < DAY_IN_SECONDS) ? 1 : 0;
+            $month += ($now - $at < self::HEADS_UP_MONTH_DAYS * DAY_IN_SECONDS) ? 1 : 0;
+        }
+        if ($day >= self::HEADS_UP_ADDRESS_DAY) {
+            return 'address_day';
+        }
+        if ($month >= self::HEADS_UP_ADDRESS_MONTH) {
+            return 'address_month';
+        }
+        return '';
+    }
+
+    /** The account's heads-up history (HEADS_UP_META): address hash => unix time, junk left out. */
+    public static function heads_up_history($user_id) {
+        $raw = intval($user_id) > 0 ? maybe_unserialize(get_user_meta(intval($user_id), self::HEADS_UP_META, true)) : array();
+        $out = array();
+        foreach (is_array($raw) ? $raw : array() as $hash => $at) {
+            if (is_string($hash) && preg_match('/^[0-9a-f]{64}$/D', $hash) === 1 && is_numeric($at) && intval($at) > 0) {
+                $out[$hash] = intval($at);
+            }
+        }
+        return $out;
+    }
+
+    /** The site-wide transient's name for an address (no address stored: a prefix of its hash). */
+    public static function heads_up_key($address) {
+        return self::HEADS_UP_SEEN_PREFIX . substr(hash('sha256', self::normalise($address)), 0, 40);
+    }
+
+    /** When heads-ups went to this address, site-wide (unix times, the last 30 days). */
+    public static function heads_up_times($address) {
+        $raw = get_transient(self::heads_up_key($address));
+        $out = array();
+        foreach (is_array($raw) ? $raw : array() as $at) {
+            if (is_numeric($at) && intval($at) > 0) {
+                $out[] = intval($at);
+            }
+        }
+        return $out;
+    }
+
+    /** A heads-up went: the account's history and the address's site-wide times. */
+    private static function note_heads_up($user_id, $address) {
+        $now = time();
+        $history = array();
+        foreach (self::heads_up_history($user_id) as $hash => $at) {
+            if ($now - $at < self::HEADS_UP_SAME_DAYS * DAY_IN_SECONDS) {
+                $history[$hash] = $at;
+            }
+        }
+        $history[hash('sha256', self::normalise($address))] = $now;
+        update_user_meta(intval($user_id), self::HEADS_UP_META, $history);
+        $times = array();
+        foreach (self::heads_up_times($address) as $at) {
+            if ($now - $at < self::HEADS_UP_MONTH_DAYS * DAY_IN_SECONDS) {
+                $times[] = $at;
+            }
+        }
+        $times[] = $now;
+        set_transient(self::heads_up_key($address), $times, self::HEADS_UP_MONTH_DAYS * DAY_IN_SECONDS);
     }
 
     /** The heads-up: array(subject, email (render()'s), headers). No copies header. */
     public static function heads_up_email($user_id, $address) {
         $uid = intval($user_id);
-        $name = self::member_name($uid);
+        $name = self::safe_name($uid);
         $stop = self::stop_url($uid, $address);
         $built = TeamOversight_Email::render(array(
             'program' => 'Club emails',
@@ -690,30 +853,26 @@ class TeamOversight_Email_Copies {
 
     /**
      * One copy per extra address of each account in $to, each its own email
-     * to that address only, with the note and the stop link. Skips an
-     * address in $to, any account's own email, and one already copied in
-     * this call. A failure is logged (masked address), never thrown.
-     * Returns how many copies went.
+     * to that address only, with the note and the stop link. Called by
+     * TeamOversight_Email::send() only once the email itself went. Skips an
+     * address that gets this send itself (in $to, or a Cc or Bcc in
+     * $headers) and one already copied in this call. An address that is
+     * another account's own email gets its copy (club decision, 7 Dec 2026).
+     * A failure is logged (masked address), never thrown. Returns how many
+     * copies went.
      */
     public static function send_copies($to, $subject, array $email, array $headers) {
         $sent = 0;
         try {
             $to_list = self::address_list($to);
-            $copied = array();
+            $copied = array_fill_keys(array_merge($to_list, self::header_addresses($headers, array('Cc', 'Bcc'))), true);
             foreach ($to_list as $address) {
                 $user = get_user_by('email', $address);
                 if (!$user) {
                     continue;
                 }
-                $copies = array_values(array_filter(self::addresses($user->ID), function ($copy) use ($to_list, $copied) {
-                    return !in_array($copy, $to_list, true) && !isset($copied[$copy]);
-                }));
-                if (!$copies) {
-                    continue;
-                }
-                $taken = self::account_emails($copies);
-                foreach ($copies as $copy) {
-                    if (isset($taken[$copy]) || isset($copied[$copy])) {
+                foreach (self::addresses($user->ID) as $copy) {
+                    if (isset($copied[$copy])) {
                         continue;
                     }
                     $copied[$copy] = true;
@@ -748,6 +907,21 @@ class TeamOversight_Email_Copies {
         return $out;
     }
 
+    /** The addresses in these headers' lines (e.g. Cc and Bcc), lower-cased, each once. */
+    private static function header_addresses(array $headers, array $names) {
+        $out = array();
+        foreach (self::header_lines($headers) as $line) {
+            foreach ($names as $name) {
+                if (self::is_header($line, $name)) {
+                    $value = substr(ltrim($line), strlen($name) + 1);
+                    $out = array_merge($out, self::address_list($value));
+                    break;
+                }
+            }
+        }
+        return array_values(array_unique($out));
+    }
+
     private static function send_copy($user_id, $address, $subject, array $email, array $headers) {
         $error = '';
         $catch = function ($wp_error) use (&$error) {
@@ -759,7 +933,7 @@ class TeamOversight_Email_Copies {
         add_action('wp_mail_failed', $catch);
         try {
             $stop = self::stop_url($user_id, $address);
-            $copy = TeamOversight_Email::with_copy_note($email, self::member_name($user_id), $stop);
+            $copy = TeamOversight_Email::with_copy_note($email, self::safe_name($user_id), $stop);
             $ok = TeamOversight_Email::send($address, $subject, $copy, self::copy_headers($headers, $stop));
         } catch (\Throwable $e) {
             $ok = false;
@@ -1052,7 +1226,7 @@ class TeamOversight_Email_Copies {
             return $out;
         }
         $on = $facts['user_id'] > 0 && in_array($facts['address'], self::addresses($facts['user_id']), true);
-        $out['html'] = self::stop_page($on ? 'ask' : 'done', self::member_first($facts['user_id']), self::token_url($token));
+        $out['html'] = self::stop_page($on ? 'ask' : 'done', self::safe_first($facts['user_id']), self::token_url($token));
         return $out;
     }
 
@@ -1093,8 +1267,10 @@ class TeamOversight_Email_Copies {
 
     /**
      * For the administrator's box: listed = each stored address (as typed,
-     * key order) with its added date and whether copies go to it (and why
-     * not); stopped = the stopped list.
+     * key order) with its added date, whether copies go to it (and why
+     * not) and own_account (it is another account's own email: copies still
+     * go, club decision 7 Dec 2026; a note for the administrator only);
+     * stopped = the stopped list.
      */
     public static function admin_facts($user_id) {
         $uid = intval($user_id);
@@ -1118,11 +1294,14 @@ class TeamOversight_Email_Copies {
             } elseif (!in_array($address, $going, true)) {
                 $why = $address === self::normalise($user->user_email) ? 'it\'s the account\'s own email'
                     : (in_array($address, $out['stopped'], true) ? 'it asked to stop' : 'not a valid address');
-            } elseif (isset($taken[$address])) {
-                $why = 'it has its own club account';
             }
             $seen[] = $address;
-            $out['listed'][] = array('address' => $address, 'added' => isset($added[$address]) ? $added[$address] : '', 'why_not' => $why);
+            $out['listed'][] = array(
+                'address' => $address,
+                'added' => isset($added[$address]) ? $added[$address] : '',
+                'why_not' => $why,
+                'own_account' => $why === '' && isset($taken[$address]),
+            );
         }
         return $out;
     }

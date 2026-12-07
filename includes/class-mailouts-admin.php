@@ -736,6 +736,9 @@ class TeamOversight_Mailouts_Admin {
                 $draft = $r->state === 'draft';
                 $live_counts = in_array($r->state, array('sending', 'paused'), true) ? TeamOversight_Mailouts::counts(intval($r->id)) : null;
                 $sent = $draft ? '' : ($live_counts ? $live_counts['sent'] : intval($r->sent_total));
+                // 2.0.5: copies sent, apart from the people sent ("1,242, and 37 copies").
+                $copies_sent = $live_counts ? $live_counts['copies_sent'] : (isset($r->copies_sent_total) ? intval($r->copies_sent_total) : 0);
+                $with_copies = $live_counts ? $live_counts['copies'] > 0 : $copies_sent > 0;
                 $problems = $draft ? '' : ($live_counts ? $live_counts['problems'] : intval($r->problem_total));
                 $last = max((string) $r->updated_at, (string) $r->started_at, (string) $r->finished_at);
                 $by = $draft ? self::name_of($r->updated_by) : self::name_of($r->sent_by);
@@ -746,7 +749,7 @@ class TeamOversight_Mailouts_Admin {
                     . '<td>' . esc_html(self::kind_label($r->kind)) . '</td>'
                     . '<td><span class="mo-chip is-' . esc_attr($r->state) . '">' . esc_html($status) . '</span></td>'
                     . '<td>' . ($draft ? '&mdash;' : esc_html(number_format(intval($r->total)))) . '</td>'
-                    . '<td>' . ($draft ? '&mdash;' : esc_html(number_format(intval($sent)))) . '</td>'
+                    . '<td data-sort="' . ($draft ? '' : intval($sent)) . '">' . ($draft ? '&mdash;' : esc_html(number_format(intval($sent)) . ($with_copies ? ', and ' . number_format($copies_sent) . ' ' . ($copies_sent === 1 ? 'copy' : 'copies') : ''))) . '</td>'
                     . '<td>' . ($draft ? '&mdash;' : esc_html(number_format(intval($problems)))) . '</td>'
                     . '<td data-sort="' . esc_attr($last) . '">' . esc_html(self::d($last)) . '</td>'
                     . '<td>' . esc_html($by) . '</td>'
@@ -1302,7 +1305,7 @@ class TeamOversight_Mailouts_Admin {
         }
         $total = intval($resolved['total']);
         // 2.0.5: copies to members' extra addresses, shown apart (the confirm compares people only).
-        $copies = count(TeamOversight_Mailouts::copy_people(array_values($resolved['people'])));
+        $copies = count(TeamOversight_Mailouts::copy_people(array_values($resolved['people']), $kind));
         $estimate = TeamOversight_Mailouts::queue_estimate($total + $copies);
         echo '<div class="mo-section">';
         echo '<p class="mo-total">Send "' . self::h($row->subject) . '" to ' . esc_html(self::people($total) . ($copies > 0 ? ', and ' . TeamOversight_Mailouts::copies_words($copies) : '')) . '? At up to ' . number_format(TeamOversight_Mailouts::HOUR_CAP)
@@ -1340,13 +1343,23 @@ class TeamOversight_Mailouts_Admin {
             }
         }
 
-        // 2.0.5: the people total, plus the copies to extra addresses (their own rows).
+        // A list cleared KEEP_DAYS after the mailout finished: the stored totals.
+        if ($c['rows'] === 0 && in_array($row->state, array('done', 'cancelled'), true)) {
+            $c['sent'] = intval($row->sent_total);
+            $c['problems'] = intval($row->problem_total);
+            $c['left_out'] = intval($row->skipped_total);
+            $c['copies_sent'] = isset($row->copies_sent_total) ? intval($row->copies_sent_total) : 0;
+            $c['copies'] = $c['copies_sent'];
+        }
+        // 2.0.5: people sent and copies sent apart ("Sent 1,242 of 1,250, and 37 of 40 copies"); the bar
+        // counts both against both totals.
         $people = intval($row->total);
         $total = $people + $c['copies'];
-        $done_n = $c['sent'];
+        $done_n = $c['sent'] + $c['copies_sent'];
         $pct = $total > 0 ? min(100, (int) round($done_n * 100 / $total)) : 0;
         $parts = array(
-            'Sent ' . number_format($c['sent']) . ' of ' . number_format($total),
+            'Sent ' . number_format($c['sent']) . ' of ' . number_format($people)
+                . ($c['copies'] > 0 ? ', and ' . number_format($c['copies_sent']) . ' of ' . number_format($c['copies']) . ' ' . ($c['copies'] === 1 ? 'copy' : 'copies') : ''),
             'Waiting ' . number_format($c['waiting']),
             'Problems ' . number_format($c['problems']),
             'Left out ' . number_format($c['left_out']),
@@ -1355,7 +1368,6 @@ class TeamOversight_Mailouts_Admin {
             $parts[] = 'Cancelled ' . number_format($c['cancelled']);
         }
         echo '<div class="mo-section"><h2>Progress</h2><p class="mo-total">' . implode(' &middot; ', array_map('esc_html', $parts)) . '</p>'
-            . ($c['copies'] > 0 ? '<p>' . esc_html(self::people($people) . ', and ' . TeamOversight_Mailouts::copies_words($c['copies']) . ' (' . number_format($c['copies_sent']) . ' sent).') . '</p>' : '')
             . '<div class="mo-bar" role="progressbar" aria-label="Sent" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' . $pct . '"><span style="width:' . $pct . '%"></span></div>';
         if ($row->state === 'sending' && $c['waiting'] > 0) {
             $estimate = TeamOversight_Mailouts::queue_estimate($c['waiting'], $id);
@@ -1381,8 +1393,8 @@ class TeamOversight_Mailouts_Admin {
 
         echo '<div class="mo-section"><h2>Who it went to</h2><p>' . esc_html((string) $row->audience_words !== '' ? (string) $row->audience_words : TeamOversight_Mailouts::audience_words(TeamOversight_Mailouts::audience_of($row))) . '</p>';
         if ($c['skipped_reasons']) {
-            $words = array('unsubscribed' => 'unsubscribed from club news', 'no_email' => 'no valid email address', 'no_account' => 'account gone', 'duplicate' => 'merged into an account already on the list or an address that already got it',
-                'copy_removed' => 'a copy address no longer on the account', 'copy_account' => 'a copy address with its own account');
+            $words = array('unsubscribed' => 'unsubscribed from club news', 'no_email' => 'no valid email address', 'no_account' => 'account gone', 'duplicate' => 'merged into an account already on the list, or a copy to an address that gets it already',
+                'copy_removed' => 'a copy address no longer on the account');
             $lines = array();
             foreach ($c['skipped_reasons'] as $reason => $n) {
                 $lines[] = number_format($n) . ' ' . (isset($words[$reason]) ? $words[$reason] : $reason);

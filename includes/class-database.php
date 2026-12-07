@@ -638,11 +638,16 @@ class TeamOversight_Database {
                     dbDelta($sql);
                 }
             }
-            // 2.0.5: a recipient row's copy_of (a copy to a member's extra address; 0 = the person's own row) on a
-            // table made before it. One guarded ALTER behind SHOW TABLES then SHOW COLUMNS, as 2.0.0's.
+            // 2.0.5: a recipient row's copy_of (a copy to a member's extra address; 0 = the person's own row), and
+            // a mailout's copies_sent_total (copies sent, apart from sent_total's people), on tables made before
+            // them. One guarded ALTER each, behind SHOW TABLES then SHOW COLUMNS, as 2.0.0's.
             $mailout_rt = $wpdb->prefix . TeamOversight_Mailouts::RECIPIENTS;
             if ($wpdb->get_var("SHOW TABLES LIKE '{$mailout_rt}'") && empty($wpdb->get_results("SHOW COLUMNS FROM {$mailout_rt} LIKE 'copy_of'"))) {
                 $wpdb->query("ALTER TABLE {$mailout_rt} ADD COLUMN copy_of bigint(20) unsigned NOT NULL DEFAULT 0");
+            }
+            $mailout_t = $wpdb->prefix . TeamOversight_Mailouts::TABLE;
+            if ($wpdb->get_var("SHOW TABLES LIKE '{$mailout_t}'") && empty($wpdb->get_results("SHOW COLUMNS FROM {$mailout_t} LIKE 'copies_sent_total'"))) {
+                $wpdb->query("ALTER TABLE {$mailout_t} ADD COLUMN copies_sent_total int(10) unsigned NOT NULL DEFAULT 0");
             }
         }
 
