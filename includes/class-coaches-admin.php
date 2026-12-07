@@ -77,7 +77,7 @@ class TeamOversight_Coaches_Admin {
         'intro' => 'One-line intro',
         'bio' => 'Short bio',
         'accreditation' => 'Accreditation',
-        'accreditation_other' => 'Accreditation (Other)',
+        'accreditation_other' => 'Other accreditation',
         'highlights' => 'Highlights',
         'playing_background' => 'Background',
         'program_roles' => 'What they coach',
@@ -1215,10 +1215,16 @@ class TeamOversight_Coaches_Admin {
                 . '<span class="mc-count" id="mc-bio-count" aria-live="polite">' . self::plural($words, 'word', 'words') . ' (aim for about ' . (int) TeamOversight_Coaches::BIO_AIM_WORDS . ')</span>',
             '2 to 4 sentences: facts and what players can expect. Plain text; a blank line starts a new paragraph. No contact details.');
 
+        // 2.0.1: the VA level and the Other accreditation are two fields, each its own chip. A profile saved
+        // before 2.0.1 with Other (no VA level then) opens with the list on Not set and its text in Other.
+        $va = array_key_exists((string) $v['accreditation'], TeamOversight_Coaches::VA_LEVELS) ? (string) $v['accreditation'] : '';
         self::field_row('Accreditation', 'mc-accreditation',
-            '<select id="mc-accreditation" name="accreditation">' . self::options(TeamOversight_Coaches::ACCREDITATIONS, $v['accreditation'], 'Not set (no chip shows)') . '</select>'
-                . ' <span id="mc-accreditation-other"><label for="mc-accreditation-other-text">Other:</label> <input type="text" class="regular-text" id="mc-accreditation-other-text" name="accreditation_other" value="' . esc_attr($v['accreditation_other']) . '"></span>',
-            'Optional. The card simply has no chip when it\'s not set. If they answered none, leave it as Not set: Other\'s text is printed on the chip as typed.');
+            '<select id="mc-accreditation" name="accreditation">' . self::options(TeamOversight_Coaches::VA_LEVELS, $va, 'Not set (no chip shows)') . '</select>',
+            'Their Volleyball Australia level, shown on the card as a chip (VA Level 3 National). Optional: if they answered none, leave it as Not set.');
+
+        self::field_row('Other accreditation', 'mc-accreditation-other-text',
+            '<input type="text" class="regular-text" id="mc-accreditation-other-text" name="accreditation_other" value="' . esc_attr($v['accreditation_other']) . '" placeholder="e.g. FIVB Level 2">',
+            'Optional. Any other coaching accreditation, typed as it should read, e.g. FIVB Level 2. It gets its own chip, next to the VA level when both are set.');
 
         $highlights = '';
         foreach ($v['highlights'] as $i => $line) {
@@ -2141,13 +2147,6 @@ class TeamOversight_Coaches_Admin {
                     };
                     bio.addEventListener('input', showBio);
                     showBio();
-                }
-
-                var acc = byId('mc-accreditation'), other = byId('mc-accreditation-other');
-                if (acc && other) {
-                    var showOther = function () { other.hidden = acc.value !== 'other'; };
-                    acc.addEventListener('change', showOther);
-                    showOther();
                 }
 
                 // The live card preview: 500 ms after the last change anywhere in the form, the form goes (without

@@ -294,8 +294,10 @@ class TeamOversight_Coaches_Public {
      * status nor consent: data() passes only published, guarded rows, and
      * the preview deliberately draws a draft. The card is a whitelist:
      *   id, name, display (full | name_only),
-     *   intro, bio, chip (the accreditation chip's text, '' when not set),
-     *   chip_title, highlights (a list), background,
+     *   intro, bio, chips (2.0.1: the accreditation chips in order, each
+     *   array(text, title): the VA level's, then the Other accreditation's,
+     *   each only when set; empty when neither is; it replaced 1.81.0's
+     *   single chip and chip_title), highlights (a list), background,
      *   photo_id (0 unless it is the cleared photo and an image),
      *   programs (program key => lead | coach | assistant, programs that
      *   exist only), details (program key => Which team, only where the
@@ -310,15 +312,16 @@ class TeamOversight_Coaches_Public {
         $full = isset($row->display_mode) && (string) $row->display_mode === 'full';
         $photo = intval(isset($row->photo_id) ? $row->photo_id : 0);
         $cleared = intval(isset($row->photo_cleared_id) ? $row->photo_cleared_id : 0);
-        $chip = '';
-        $chip_title = '';
+        // 2.0.1: the VA level and the Other accreditation are separate chips. A row saved before 2.0.1 with
+        // 'other' (no VA level then) shows its Other text alone, exactly as it did.
+        $chips = array();
         $acc = isset($row->accreditation) ? (string) $row->accreditation : '';
-        if ($acc === 'other') {
-            $chip = trim(isset($row->accreditation_other) ? (string) $row->accreditation_other : '');
-            $chip_title = 'Coaching accreditation';
-        } elseif ($acc !== '' && array_key_exists($acc, TeamOversight_Coaches::ACCREDITATIONS)) {
-            $chip = 'VA ' . TeamOversight_Coaches::ACCREDITATIONS[$acc];
-            $chip_title = 'Volleyball Australia coaching accreditation';
+        if ($acc !== '' && array_key_exists($acc, TeamOversight_Coaches::VA_LEVELS)) {
+            $chips[] = array('text' => 'VA ' . TeamOversight_Coaches::VA_LEVELS[$acc], 'title' => 'Volleyball Australia coaching accreditation');
+        }
+        $other = trim(isset($row->accreditation_other) ? (string) $row->accreditation_other : '');
+        if ($other !== '') {
+            $chips[] = array('text' => $other, 'title' => 'Coaching accreditation');
         }
         return array(
             'id' => intval(isset($row->id) ? $row->id : 0),
@@ -326,8 +329,7 @@ class TeamOversight_Coaches_Public {
             'display' => $full ? 'full' : 'name_only',
             'intro' => $full ? trim(isset($row->intro) ? (string) $row->intro : '') : '',
             'bio' => $full ? trim(isset($row->bio) ? (string) $row->bio : '') : '',
-            'chip' => $full ? $chip : '',
-            'chip_title' => $full && $chip !== '' ? $chip_title : '',
+            'chips' => $full ? $chips : array(),
             'highlights' => $full ? TeamOversight_Coaches::highlights_of($row) : array(),
             'background' => $full ? trim(isset($row->playing_background) ? (string) $row->playing_background : '') : '',
             'photo_id' => ($full && $photo > 0 && $cleared === $photo && wp_attachment_is_image($photo)) ? $photo : 0,
@@ -589,7 +591,7 @@ class TeamOversight_Coaches_Public {
      * Read more link to, else grid_url()).
      *
      * A strip card is the face, the role, the name (linked to its grid card
-     * for a Full profile when there is a grid page), the chip when set, the
+     * for a Full profile when there is a grid page), the chips when set, the
      * intro and (1.82.1), when there is a grid page and has_more(), a Read
      * more link to the same grid card; a grid card has every role on its
      * role line and, for a Full profile when has_more(), the Read more
@@ -645,9 +647,13 @@ class TeamOversight_Coaches_Public {
         }
         $body .= '<h3 class="murvc-coach-name">' . $name . '</h3>';
         if ($full) {
-            if (!empty($card['chip'])) {
-                $title = isset($card['chip_title']) ? (string) $card['chip_title'] : '';
-                $body .= '<p class="murvc-coach-chip"' . ($title !== '' ? ' title="' . esc_attr($title) . '"' : '') . '>' . esc_html((string) $card['chip']) . '</p>';
+            foreach (isset($card['chips']) && is_array($card['chips']) ? $card['chips'] : array() as $chip) {
+                $text = is_array($chip) && isset($chip['text']) ? trim((string) $chip['text']) : '';
+                if ($text === '') {
+                    continue;
+                }
+                $title = isset($chip['title']) ? (string) $chip['title'] : '';
+                $body .= '<p class="murvc-coach-chip"' . ($title !== '' ? ' title="' . esc_attr($title) . '"' : '') . '>' . esc_html($text) . '</p>';
             }
             if (!empty($card['intro'])) {
                 $body .= '<p class="murvc-coach-intro">' . esc_html((string) $card['intro']) . '</p>';
@@ -802,7 +808,7 @@ class TeamOversight_Coaches_Public {
         .murvc-coach-name{margin:0 0 4px;font-size:1.1em;line-height:1.25;color:var(--cc-navy)}
         .murvc-coach-name a{color:inherit;text-decoration:none}
         .murvc-coach-intro{margin:0 0 4px;font-size:14px;color:var(--cc-muted)}
-        .murvc-coach-chip{display:inline-block;margin:2px 0 6px;padding:2px 10px;border-radius:12px;font-size:12px;font-weight:600;background:#fff;border:1px solid var(--cc-border);color:var(--cc-navy)}
+        .murvc-coach-chip{display:inline-block;margin:2px 6px 6px 0;padding:2px 10px;border-radius:12px;font-size:12px;font-weight:600;background:#fff;border:1px solid var(--cc-border);color:var(--cc-navy)}
         .murvc-coaches--grid .murvc-coach-face{flex-basis:88px}
         .murvc-coaches--grid .murvc-coach-img,.murvc-coaches--grid .murvc-coach-initials{width:88px;height:88px}
         .murvc-coach-filters{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}

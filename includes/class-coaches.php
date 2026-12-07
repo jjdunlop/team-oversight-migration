@@ -122,8 +122,13 @@ class TeamOversight_Coaches {
     /** The most pages and posts pages() lists. */
     const PAGES_MAX = 50;
 
+    // Every stored accreditation value and its words. 'other' is the 1.81.0 to 2.0.0 form's choice (Other was on
+    // the VA list then); since 2.0.1 it means no VA level and is kept here only so old rows and history read.
     const ACCREDITATIONS = array('l1' => 'Level 1', 'l2a' => 'Level 2 Associate', 'l2s' => 'Level 2 State',
         'l3a' => 'Level 3 Associate', 'l3n' => 'Level 3 National', 'other' => 'Other');
+    /** 2.0.1: the Volleyball Australia levels, the Accreditation list's choices (ACCREDITATIONS without 'other'). */
+    const VA_LEVELS = array('l1' => 'Level 1', 'l2a' => 'Level 2 Associate', 'l2s' => 'Level 2 State',
+        'l3a' => 'Level 3 Associate', 'l3n' => 'Level 3 National');
     const CONSENT_METHODS = array('email' => 'Agreed by email', 'form' => 'Agreed on a form',
         'in_person' => 'Agreed in person', 'message' => 'Agreed by text or message', 'declined' => 'Asked not to be shown');
     // The methods that count as consent: every CONSENT_METHODS key except declined (test A checks this).
@@ -1393,25 +1398,27 @@ class TeamOversight_Coaches {
             }
         }
 
-        // Accreditation: '' (not set: no chip) or a key; Other needs text that isn't a "none" answer.
+        // Accreditation (2.0.1, club request 7 Dec 2026): a VA level ('' = not set) and, on its own, an Other
+        // accreditation typed as it should read (e.g. FIVB Level 2). Each one set is its own chip, so a coach can
+        // show both. A posted 'other' (a page drawn before 2.0.1, when Other was on the VA list) means no VA level.
         $acc = $code('accreditation');
         $other = $line('accreditation_other');
-        if ($acc !== '' && !array_key_exists($acc, self::ACCREDITATIONS)) {
+        if ($acc === 'other') {
+            $acc = '';
+        }
+        if ($acc !== '' && !array_key_exists($acc, self::VA_LEVELS)) {
             $errors[] = 'Choose an accreditation from the list.';
             $acc = '';
         }
-        if ($acc !== 'other') {
+        $plain = trim((string) preg_replace('/\s+/u', ' ', $other));
+        if ($plain === '') {
             $other = '';
+        } elseif (preg_match('/^(none|none yet|nil|n\/?a|unaccredited|not accredited|not yet|no|-+)$/i', $plain) === 1) {
+            $errors[] = 'Leave Other accreditation blank: the card simply shows no chip for it.';
+        } elseif ($acc !== '' && self::repeats_level($plain, self::VA_LEVELS[$acc])) {
+            $errors[] = 'Other accreditation repeats the VA level, which has its own chip. Leave it blank.';
         } else {
-            $plain = trim((string) preg_replace('/\s+/u', ' ', $other));
-            if ($plain === '') {
-                $acc = '';
-                $other = '';
-            } elseif (preg_match('/^(none|none yet|nil|n\/?a|unaccredited|not accredited|not yet|no|-+)$/i', $plain) === 1) {
-                $errors[] = 'Leave accreditation as Not set: the card simply shows no chip.';
-            } else {
-                $public[] = array('The Other accreditation', $other, self::OTHER_MAX);
-            }
+            $public[] = array('The Other accreditation', $other, self::OTHER_MAX);
         }
         $fields['accreditation'] = $acc;
         $fields['accreditation_other'] = $other;
@@ -1531,6 +1538,16 @@ class TeamOversight_Coaches {
         }
 
         return array($fields, array_values(array_unique($errors)));
+    }
+
+    /**
+     * 2.0.1: is the Other accreditation's text ($plain, its spaces already
+     * collapsed) only the VA level ($label, e.g. Level 3 National) again,
+     * with or without "VA" or "Volleyball Australia" in front?
+     */
+    private static function repeats_level($plain, $label) {
+        $text = trim((string) preg_replace('/^(va|volleyball australia)\b[\s:,-]*/i', '', (string) $plain));
+        return strtolower($text) === strtolower((string) $label);
     }
 
     /** A stored profile row in clean_fields()' shape, to compare a save against. */
