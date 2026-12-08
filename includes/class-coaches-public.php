@@ -956,7 +956,9 @@ class TeamOversight_Coaches_Public {
      * 700px, the buttons from 700px (an unpressed button's border is
      * #6b7890, 3:1). A tile's intro shows from 600px: on a tile with Read
      * more two lines, or as many as --cw-lines says (the script sets it to
-     * fill the room a tile has, 2.0.4; printing keeps two), and not on phones. The sheet (dialog.murvc-cw-sheet,
+     * fill the room a tile has, 2.0.4; printing keeps two); on phones only
+     * where the script finds room for a whole line (the class
+     * murvc-cw-intro--fill and --cw-lines, 2.0.6), else not at all. The sheet (dialog.murvc-cw-sheet,
      * made by the script) fills a phone screen under 760px; under 360px its
      * Previous and Next buttons say only that. Without the script
      * (.murvc-cw-js not set) Read more opens the tile full width in place,
@@ -1080,7 +1082,7 @@ class TeamOversight_Coaches_Public {
         .murvc-coaches--grid .murvc-cw-chips{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0 0;padding:0;list-style:none}
         .murvc-coaches--grid .murvc-cw-chips li{max-width:100%;margin:0;padding:3px 9px;border:1px solid var(--cc-border);border-radius:12px;background:#fff;font-size:12px;font-weight:600;line-height:1.35;color:var(--cc-navy)}
         .murvc-coaches--grid .murvc-cw-intro{margin:8px 0 0;font-size:14px;line-height:1.45;color:var(--cc-muted)}
-        @media (max-width:599px){.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{display:none}}
+        @media (max-width:599px){.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{display:none}.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro.murvc-cw-intro--fill{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:var(--cw-lines,1);line-clamp:var(--cw-lines,1);overflow:hidden}}
         @media (min-width:600px){.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:var(--cw-lines,2);line-clamp:var(--cw-lines,2);overflow:hidden}}
         @media print{.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{-webkit-line-clamp:2;line-clamp:2}}
         .murvc-coaches--grid .murvc-cw-open,.murvc-coaches--grid .murvc-cw-more>summary{display:inline-flex;align-items:center;gap:6px;align-self:flex-start;min-height:32px;margin:auto 0 0;padding:10px 0 0;border:0;background:none;color:var(--cc-blue);font-size:14px;font-weight:600;line-height:1.3}
@@ -1220,8 +1222,13 @@ class TeamOversight_Coaches_Public {
      *    closes), every tile with Read more goes back to two lines, then a
      *    cut intro gets --cw-lines (2 plus the whole lines its gap holds,
      *    measured against half the cut intro's own height), so the row never
-     *    grows and the last line keeps its ellipsis. The sheet's copy of the
-     *    intro drops it; printing keeps two lines.
+     *    grows and the last line keeps its ellipsis. Below 600px (2.0.6, club
+     *    request 8 Dec 2026) the intro is hidden, so the same gap is filled
+     *    by phone(): the gap measured with the intro hidden, then one line
+     *    shown on every tile with a gap (the class murvc-cw-intro--fill) to
+     *    measure its margin and line box, then --cw-lines set to the whole
+     *    lines that fit, or the class taken off when not even one does. The
+     *    sheet's copy of the intro drops both; printing keeps two lines.
      *  - A #coach-<id> address, on load and on hashchange, opens that coach
      *    (back on All first if a filter hid it); without the sheet it opens
      *    the details in place and scrolls to the tile. A coach with no Read
@@ -1291,7 +1298,7 @@ class TeamOversight_Coaches_Public {
             // More of the intro where a tile has room (2.0.4): the tiles in a row are as tall as the tallest, so a tile with
             // no chips or Also: line has a gap above Read more. From 600px every tile with Read more goes back to two lines
             // (the CSS default), then each cut intro gets the whole lines its gap holds, so the row never grows; the last line
-            // keeps its ellipsis. Below 600px the intro is left for the sheet, and printing keeps two lines (the CSS).
+            // keeps its ellipsis. Below 600px see phone(); printing keeps two lines (the CSS).
             var WIDE = window.matchMedia ? window.matchMedia("(min-width: 600px)") : null, fitting = 0;
             function fit(w) {
                 var found = [];
@@ -1299,14 +1306,40 @@ class TeamOversight_Coaches_Public {
                     var tile = card(li), p = tile.querySelector(".murvc-cw-intro"), b = tile.querySelector(".murvc-cw-open");
                     if (!p || !b || !tile.classList.contains("murvc-cw-tile--more")) { return; }
                     p.style.removeProperty("--cw-lines");
-                    if (WIDE && WIDE.matches && !li.hidden && !b.hidden) { found.push({ p: p, b: b }); }
+                    p.classList.remove("murvc-cw-intro--fill");
+                    if (WIDE && !li.hidden && !b.hidden) { found.push({ p: p, b: b }); }
                 });
+                if (found.length && !WIDE.matches) { phone(found); return; }
                 found.forEach(function (x) {
                     // Only a cut intro needs more, and a cut intro is two lines tall, so half its height is the real line box.
                     var r = x.p.getBoundingClientRect(), line = x.p.scrollHeight > x.p.clientHeight + 1 ? r.height / 2 : 0, room = x.b.getBoundingClientRect().top - r.bottom;
                     x.more = line > 0 && room > 0 ? Math.floor((room + 0.01) / line) : 0;
                 });
                 found.forEach(function (x) { if (x.more > 0) { x.p.style.setProperty("--cw-lines", String(2 + x.more)); } });
+            }
+            // Below 600px a tile with Read more hides its intro (the CSS), so a tile with no chips or Also: line has a gap
+            // above Read more instead (2.0.6). Each tile gets the whole lines of its intro that fit in that gap: the gap is
+            // measured with the intro hidden, then every tile with a gap shows one line at once, so the margin and the line
+            // box are measured too, never worked out; a tile whose gap holds less than one line hides it again. The row never
+            // grows, and the last line keeps its ellipsis.
+            function phone(found) {
+                found.forEach(function (x) {
+                    var e = x.p.previousElementSibling;
+                    while (e && !e.getClientRects().length) { e = e.previousElementSibling; }
+                    x.above = e;
+                    x.room = e ? x.b.getBoundingClientRect().top - e.getBoundingClientRect().bottom : 0;
+                });
+                found.forEach(function (x) { if (x.above && x.room > 0) { x.p.classList.add("murvc-cw-intro--fill"); } });
+                found.forEach(function (x) {
+                    x.lines = 0;
+                    if (!x.above || x.room <= 0) { return; }
+                    var r = x.p.getBoundingClientRect(), need = r.bottom - x.above.getBoundingClientRect().bottom;
+                    if (r.height > 0 && need <= x.room + 0.01) { x.lines = 1 + Math.floor((x.room - need + 0.01) / r.height); }
+                });
+                found.forEach(function (x) {
+                    if (x.lines > 1) { x.p.style.setProperty("--cw-lines", String(x.lines)); }
+                    if (x.lines < 1) { x.p.classList.remove("murvc-cw-intro--fill"); }
+                });
             }
             // Once a frame at most: on resize, when the fonts and the page have loaded, after a filter and when the sheet closes.
             function refit() {
@@ -1437,7 +1470,7 @@ class TeamOversight_Coaches_Public {
                     });
                     if (intro || panel) {
                         var p = make("div", "murvc-cw-panel");
-                        if (intro) { var ic = intro.cloneNode(true); ic.removeAttribute("style"); p.appendChild(ic); }
+                        if (intro) { var ic = intro.cloneNode(true); ic.removeAttribute("style"); ic.classList.remove("murvc-cw-intro--fill"); p.appendChild(ic); }
                         if (panel) { each(panel.childNodes, function (n) { p.appendChild(n.cloneNode(true)); }); }
                         body.appendChild(p);
                     }
