@@ -972,9 +972,10 @@ class TeamOversight_Coaches_Public {
      * 700px, the buttons from 700px (an unpressed button's border is
      * #6b7890, 3:1). A tile's intro shows from 600px: on a tile with Read
      * more two lines, or as many as --cw-lines says (the script sets it to
-     * fill the room a tile has, 2.0.4; printing keeps two); on phones only
-     * where the script finds room for a whole line (the class
-     * murvc-cw-intro--fill and --cw-lines, 2.0.6), else not at all. The sheet (dialog.murvc-cw-sheet,
+     * fill the room a tile has, 2.0.4; printing keeps two); on a phone
+     * screen only where the script finds room for a whole line (the class
+     * murvc-cw-intro--fill and --cw-lines, 2.0.6; a page printed under
+     * 600px hides it, as before), else not at all. The sheet (dialog.murvc-cw-sheet,
      * made by the script) fills a phone screen under 760px; under 360px its
      * Previous and Next buttons say only that. Without the script
      * (.murvc-cw-js not set) Read more opens the tile full width in place,
@@ -1098,7 +1099,8 @@ class TeamOversight_Coaches_Public {
         .murvc-coaches--grid .murvc-cw-chips{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0 0;padding:0;list-style:none}
         .murvc-coaches--grid .murvc-cw-chips li{max-width:100%;margin:0;padding:3px 9px;border:1px solid var(--cc-border);border-radius:12px;background:#fff;font-size:12px;font-weight:600;line-height:1.35;color:var(--cc-navy)}
         .murvc-coaches--grid .murvc-cw-intro{margin:8px 0 0;font-size:14px;line-height:1.45;color:var(--cc-muted)}
-        @media (max-width:599px){.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{display:none}.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro.murvc-cw-intro--fill{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:var(--cw-lines,1);line-clamp:var(--cw-lines,1);overflow:hidden}}
+        @media (max-width:599px){.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{display:none}}
+        @media screen and (max-width:599px){.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro.murvc-cw-intro--fill{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:var(--cw-lines,1);line-clamp:var(--cw-lines,1);overflow:hidden}}
         @media (min-width:600px){.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:var(--cw-lines,2);line-clamp:var(--cw-lines,2);overflow:hidden}}
         @media print{.murvc-coaches--grid .murvc-cw-tile--more .murvc-cw-intro{-webkit-line-clamp:2;line-clamp:2}}
         .murvc-coaches--grid .murvc-cw-open,.murvc-coaches--grid .murvc-cw-more>summary{display:inline-flex;align-items:center;gap:6px;align-self:flex-start;min-height:32px;margin:auto 0 0;padding:10px 0 0;border:0;background:none;color:var(--cc-blue);font-size:14px;font-weight:600;line-height:1.3}
@@ -1243,8 +1245,10 @@ class TeamOversight_Coaches_Public {
      *    by phone(): the gap measured with the intro hidden, then one line
      *    shown on every tile with a gap (the class murvc-cw-intro--fill) to
      *    measure its margin and line box, then --cw-lines set to the whole
-     *    lines that fit, or the class taken off when not even one does. The
-     *    sheet's copy of the intro drops both; printing keeps two lines.
+     *    lines that fit, or the class taken off when not even one does (the
+     *    class works on screen only, so a page printed under 600px hides
+     *    the intro as before). The sheet's copy of the intro drops both;
+     *    printing keeps two lines.
      *  - A #coach-<id> address, on load and on hashchange, opens that coach
      *    (back on All first if a filter hid it); without the sheet it opens
      *    the details in place and scrolls to the tile. A coach with no Read
