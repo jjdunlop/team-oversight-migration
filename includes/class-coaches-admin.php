@@ -1027,7 +1027,7 @@ class TeamOversight_Coaches_Admin {
                 <h3>Retire or hide a coach</h3>
                 <p>For a program coach, set that program back to blank and clear its Which team box. To hide someone straight away, point at their name in the list (or Tab to it) and click Hide from website, or use Hide from website on their profile. Never delete a profile: there is no delete. To get rid of a photo file, ask an administrator to delete it in Media: Remove photo only takes it off the profile, and the file stays.</p>
                 <h3>Reorder</h3>
-                <p>You don't need to. The top role (Lead coach or Head coach) comes first, then coaches, then assistants, then A to Z. To put someone first, give them the program's top role.</p>
+                <p>You don't need to. The top role (Lead coach or Head coach) comes first, then coaches, then assistants. On the Our coaches page and the home page scroller, each of those groups follows the programs' Order on <a href="<?php echo $programs; ?>">Programs and settings</a> (a coach goes with the program of their highest role), then A to Z. A program's own strip goes by the role on that program, then A to Z. To put someone first, give them the program's top role; to move a whole program up, lower its Order.</p>
                 <h3>New season</h3>
                 <p>Work through <a href="<?php echo $check; ?>">Needs checking</a>. Nothing is pre-ticked, so each confirmation is a deliberate click: tick several and choose Still correct, or open a profile and click Update.</p>
                 <h3>New program</h3>

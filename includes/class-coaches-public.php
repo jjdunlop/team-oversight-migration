@@ -388,38 +388,54 @@ class TeamOversight_Coaches_Public {
     /**
      * The cards in display order: with $ctx['program'] (a program strip, or
      * a grid for one program) by their rank on that program, else (the
-     * grid) by their best rank across every public role; then by name,
-     * compared with accents folded (Élodie among the E's) and naturally
-     * (strnatcasecmp), then by profile id. Returns a list.
+     * grid and the scroller of every coach) by their best rank across every
+     * public role, then (2.0.6, club request 8 Dec 2026) by where the
+     * program of that best role sits in programs() (Programs and settings'
+     * Order; with the best rank on two programs, the earlier one; a role on
+     * a program programs() no longer lists after every listed one), so the
+     * State League head coaches come before the Youth State League ones;
+     * then by name, compared with accents folded (Élodie among the E's) and
+     * naturally (strnatcasecmp), then by profile id. Returns a list.
      */
     public static function sort_cards(array $cards, array $ctx) {
         $program = isset($ctx['program']) && is_string($ctx['program']) ? $ctx['program'] : '';
+        $position = array_flip(array_keys(self::programs()));
         $list = array();
         foreach ($cards as $card) {
             $programs = isset($card['programs']) && is_array($card['programs']) ? $card['programs'] : array();
             if ($program !== '' && isset($programs[$program])) {
                 $rank = self::rank($programs[$program]);
+                $place = 0;
             } else {
                 $rank = 3;
-                foreach ($programs as $role) {
-                    $rank = min($rank, self::rank($role));
+                $place = PHP_INT_MAX;
+                foreach ($programs as $key => $role) {
+                    $role_rank = self::rank($role);
+                    $at = isset($position[$key]) ? $position[$key] : PHP_INT_MAX;
+                    if ($role_rank < $rank || ($role_rank === $rank && $at < $place)) {
+                        $rank = $role_rank;
+                        $place = $at;
+                    }
                 }
             }
-            $list[] = array($rank, remove_accents(isset($card['name']) ? (string) $card['name'] : ''), intval(isset($card['id']) ? $card['id'] : 0), $card);
+            $list[] = array($rank, $place, remove_accents(isset($card['name']) ? (string) $card['name'] : ''), intval(isset($card['id']) ? $card['id'] : 0), $card);
         }
         usort($list, function ($a, $b) {
             if ($a[0] !== $b[0]) {
                 return $a[0] < $b[0] ? -1 : 1;
             }
-            $by_name = strnatcasecmp($a[1], $b[1]);
+            if ($a[1] !== $b[1]) {
+                return $a[1] < $b[1] ? -1 : 1;
+            }
+            $by_name = strnatcasecmp($a[2], $b[2]);
             if ($by_name !== 0) {
                 return $by_name;
             }
-            return $a[2] === $b[2] ? 0 : ($a[2] < $b[2] ? -1 : 1);
+            return $a[3] === $b[3] ? 0 : ($a[3] < $b[3] ? -1 : 1);
         });
         $out = array();
         foreach ($list as $item) {
-            $out[] = $item[3];
+            $out[] = $item[4];
         }
         return $out;
     }
