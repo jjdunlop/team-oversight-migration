@@ -481,16 +481,30 @@ class TeamOversight_Program_Booking {
      * line's Player and, on 1.86.0's lines, its key: shown, never checked),
      * qty (places after refunds), state (paid / awaiting) and created. Fully
      * refunded lines are left out (4.9.1). Request cached per key and user.
+     *
+     * 2.1.0 (spec 2.3): with $product_ids (a list of product ids), only
+     * those products' lines, from orders created since 2 days before the
+     * earliest of THOSE products, so a reader of upcoming sessions never
+     * loads every order since the program's first dated product; request
+     * cached per key, user and list. Without it (null), as before.
      */
-    public static function account_lines($key, $user_id) {
+    public static function account_lines($key, $user_id, $product_ids = null) {
         $key = (string) $key;
         $user_id = intval($user_id);
         $cache_key = $key . '|' . $user_id;
+        $only = null;
+        if (is_array($product_ids)) {
+            $only = array_values(array_unique(array_filter(array_map('intval', $product_ids), function ($id) {
+                return $id > 0;
+            })));
+            sort($only);
+            $cache_key .= '|' . implode(',', $only);
+        }
         if (isset(self::$lines_cache[$cache_key])) {
             return self::$lines_cache[$cache_key];
         }
         $out = array();
-        $ids = self::dated_product_ids($key);
+        $ids = $only !== null ? $only : self::dated_product_ids($key);
         if ($user_id <= 0 || empty($ids) || !function_exists('wc_get_orders')) {
             self::$lines_cache[$cache_key] = $out;
             return $out;
@@ -629,8 +643,8 @@ class TeamOversight_Program_Booking {
         return $out;
     }
 
-    /** "5:00pm to 7:00pm" from a start and an end. */
-    private static function group_label($start, $end) {
+    /** "5:00pm to 7:00pm" from a start and an end (2.1.0: public, the emails' {session_time} spells it this way too). */
+    public static function group_label($start, $end) {
         $a = TeamOversight_Program_Sessions::time_label((string) $start);
         $b = TeamOversight_Program_Sessions::time_label((string) $end);
         return ($a !== '' && $b !== '' && $b !== $a) ? $a . ' to ' . $b : $a;
@@ -1005,22 +1019,68 @@ class TeamOversight_Program_Booking {
             }
             $out .= '</ul></div>';
         }
+        // 2.1.0 (spec 2.7.7): where the sessions are: one line when every listed session shares a
+        // venue, else each session's venue name beside it (nothing for a session with none).
+        list($venue_line, $venue_names) = self::venue_view($key, $rows);
+        $out .= $venue_line;
 
         if (!$selling) {
             $year = self::season_year($key);
             $out .= '<p class="murvc-book-closed"><strong>' . esc_html('Bookings' . ($year > 0 ? ' for ' . $year : '') . ' aren\'t open yet.') . '</strong></p>';
             if ($current > 0 && !empty($rows)) {
-                $out .= self::render_public_list($rows, $groups, $unit);
+                $out .= self::render_public_list($rows, $groups, $unit, $venue_names);
             }
             return $out . '</div>';
         }
         if (!is_user_logged_in()) {
-            $out .= self::render_public_list($rows, $groups, $unit);
+            $out .= self::render_public_list($rows, $groups, $unit, $venue_names);
             // A second way in for someone who read down the list (the box at the top is the main one).
             $out .= '<p class="murvc-book-login"><a class="button" href="' . esc_url(self::login_url(self::page_url())) . '">Log in to book</a></p>';
             return $out . '</div>';
         }
-        return $out . self::render_member($key, $setup, $rows, $groups, $unit) . '</div>';
+        return $out . self::render_member($key, $setup, $rows, $groups, $unit, $venue_names) . '</div>';
+    }
+
+    /**
+     * 2.1.0 (spec 2.7.7): the Book page's venue display for the listed
+     * sessions (TeamOversight_Program_Sessions::session_venue()): when they
+     * all share one venue the list has the line "All sessions at NAME,
+     * ADDRESS (Map)." and no per-session names; else each session with a
+     * venue shows its name. array(line html, variation id => name).
+     */
+    private static function venue_view($key, array $rows) {
+        if (empty($rows) || !class_exists('TeamOversight_Venues')) {
+            return array('', array());
+        }
+        $codes = array();
+        foreach ($rows as $row) {
+            $codes[intval($row['id'])] = TeamOversight_Program_Sessions::session_venue($row, $key);
+        }
+        $distinct = array_values(array_unique($codes));
+        if (count($distinct) === 1) {
+            $code = $distinct[0];
+            $label = $code !== '' ? TeamOversight_Venues::label($code) : '';
+            if ($label === '') {
+                return array('', array());
+            }
+            $map = TeamOversight_Venues::map_url($code);
+            return array('<p class="murvc-book-venue">' . esc_html('All sessions at ' . $label)
+                . ($map !== '' ? ' (<a href="' . esc_url($map) . '" target="_blank" rel="noopener">Map</a>)' : '') . '.</p>', array());
+        }
+        $names = array();
+        foreach ($codes as $vid => $code) {
+            $name = $code !== '' ? TeamOversight_Venues::name($code) : '';
+            if ($name !== '') {
+                $names[$vid] = $name;
+            }
+        }
+        return array('', $names);
+    }
+
+    /** 2.1.0: a session's venue name beside its date ('' when the list shows one line for all). */
+    private static function venue_span(array $venue_names, $variation_id) {
+        $vid = intval($variation_id);
+        return isset($venue_names[$vid]) ? ' <span class="murvc-book-venue-name">' . esc_html($venue_names[$vid]) . '</span>' : '';
     }
 
     /**
@@ -1083,7 +1143,7 @@ class TeamOversight_Program_Booking {
     }
 
     /** Logged out, or bookings not open: the time groups and the coming sessions of one, no names, no form (7.1.1). */
-    private static function render_public_list(array $rows, array $groups, array $unit) {
+    private static function render_public_list(array $rows, array $groups, array $unit, array $venue_names = array()) {
         $time = self::chosen_time($groups);
         $out = '';
         if (count($groups) > 1) {
@@ -1116,6 +1176,7 @@ class TeamOversight_Program_Booking {
                 }
             }
             $out .= '<li class="murvc-book-row"><span class="murvc-book-date">' . esc_html(TeamOversight_Program_Sessions::date_label($row['date'])) . '</span>'
+                . self::venue_span($venue_names, $row['id'])
                 . ($state !== '' ? ' <span class="murvc-book-state">' . esc_html($state) . '</span>' : '') . '</li>';
         }
         if (!$any) {
@@ -1242,7 +1303,7 @@ class TeamOversight_Program_Booking {
      * and gets no Add form. The time and places form is drawn only when there
      * is something to choose (two or more times, or more than one place).
      */
-    private static function render_member($key, array $setup, array $rows, array $groups, array $unit) {
+    private static function render_member($key, array $setup, array $rows, array $groups, array $unit, array $venue_names = array()) {
         $user_id = get_current_user_id();
         $name = self::program_name($key);
         $max_places = max(1, intval($setup['max_places']));
@@ -1365,6 +1426,14 @@ class TeamOversight_Program_Booking {
                 $out .= '<li>' . esc_html(TeamOversight_Program_Sessions::date_label($line['date']) . ($line['qty'] > 1 ? ' (' . $line['qty'] . ' places)' : '')) . '</li>';
             }
             $out .= '</ul></details>';
+            // 2.1.0: while the club calendar is on and its page is set, one line under the bookings.
+            if (class_exists('TeamOversight_Calendar') && method_exists('TeamOversight_Calendar', 'on') && method_exists('TeamOversight_Calendar', 'page_url')
+                && TeamOversight_Calendar::on()) {
+                $calendar_url = (string) TeamOversight_Calendar::page_url();
+                if ($calendar_url !== '') {
+                    $out .= '<p class="murvc-book-calendar">Put your sessions in your phone\'s calendar: <a href="' . esc_url($calendar_url) . '">My calendar</a></p>';
+                }
+            }
         }
         if ($mine['awaiting'] > 0) {
             $out .= '<p class="murvc-book-note">' . esc_html($mine['awaiting'] . ' awaiting payment: pay or cancel ' . ($mine['awaiting'] === 1 ? 'it' : 'them') . ' in ')
@@ -1466,10 +1535,12 @@ class TeamOversight_Program_Booking {
                 }
                 $list .= '<li class="murvc-book-row is-' . $state . '"><label><input type="checkbox" name="dates[]" value="' . esc_attr($row['date']) . '" data-cents="' . intval($row['full_cents']) . '"' . ($is_ticked ? ' checked' : '') . '> '
                     . '<span class="murvc-book-date">' . esc_html($label) . '</span></label>'
+                    . self::venue_span($venue_names, $row['id'])
                     . ($note !== '' ? ' <span class="murvc-book-state">' . esc_html($note) . '</span>' : '') . '</li>';
             } else {
                 $text = isset($words[$state]) ? $words[$state] : ($free <= self::SHOW_LEFT_AT ? $free . ' left' : '');
                 $list .= '<li class="murvc-book-row is-' . esc_attr($state) . '"><span class="murvc-book-date">' . esc_html($label) . '</span>'
+                    . self::venue_span($venue_names, $row['id'])
                     . ($text !== '' ? ' <span class="murvc-book-state">' . esc_html($text) . '</span>' : '') . '</li>';
             }
         }
@@ -1559,6 +1630,7 @@ class TeamOversight_Program_Booking {
         .murvc-book .murvc-book-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; padding: 7px 4px; border-bottom: 1px solid var(--mb-line); margin: 0; }
         .murvc-book .murvc-book-row label { display: flex; gap: 8px; align-items: center; margin: 0; cursor: pointer; }
         .murvc-book .murvc-book-state { color: var(--mb-muted); font-size: 0.92em; }
+        .murvc-book .murvc-book-venue-name { color: var(--mb-muted); font-size: 0.92em; }
         .murvc-book .is-none, .murvc-book .is-closed, .murvc-book .is-cancelled { background: var(--mb-tint); }
         .murvc-book .is-cancelled .murvc-book-state { color: var(--mb-bad); }
         .murvc-book .is-full .murvc-book-state, .murvc-book .is-closed .murvc-book-state { color: var(--mb-warn); }

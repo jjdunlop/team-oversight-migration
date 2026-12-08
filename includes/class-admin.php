@@ -83,6 +83,18 @@ class TeamOversight_Admin {
             add_action('load-' . $account_emails_hook, array('TeamOversight_Account_Emails', 'load_page'));
         }
 
+        // 2.1.0: the club calendar's settings and the club venue list (TeamOversight_Calendar, TeamOversight_Venues).
+        if (class_exists('TeamOversight_Calendar') && method_exists('TeamOversight_Calendar', 'render_admin_page')) {
+            add_submenu_page(
+                'club-membership',
+                'Calendar',
+                'Calendar',
+                'manage_options',
+                'club-membership-calendar',
+                array('TeamOversight_Calendar', 'render_admin_page')
+            );
+        }
+
         add_submenu_page(
             'club-membership',
             'Stats',

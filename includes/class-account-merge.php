@@ -197,6 +197,10 @@ class TeamOversight_Account_Merge {
             array('team_email_changes', 'user_id'),
             array('team_email_changes', 'changed_by'),
             array('team_accreditations', 'user_id'),
+            // 2.1.0: the Club Programs emails outbox (one row per email to one account; no unique key holds
+            // user_id, so the plain re-point never collides; a queued row re-pointed beside the kept
+            // account's own sent row is skipped as a duplicate at send time).
+            array('team_program_emails', 'user_id'),
         );
     }
 
@@ -288,6 +292,9 @@ class TeamOversight_Account_Merge {
                 // 2.0.0: the address the email follow-through last handled belongs to that account's own email
                 // (copied onto the kept account, the daily check would read it as an email change).
                 'murvc_email_seen', 'murvc_email_adopt_pending',
+                // 2.1.0: the calendar link's generation belongs to its own account: the merged-away account's
+                // link then answers an empty calendar, and the member opens My calendar on the kept account.
+                'murvc_calendar_gen',
             ));
         }
         if (isset($exact[$key])) {
@@ -360,6 +367,8 @@ class TeamOversight_Account_Merge {
                 'murvc_keep_it_up_hidden',
                 // 1.98.4: so does the club keeping a player off it.
                 'murvc_keep_it_up_kept_off',
+                // 2.1.0: day-before reminders turned off on either account stay off on the kept account.
+                'murvc_program_reminders',
             ));
         }
         return isset($keys[$key]) || preg_match('/^intended_?membership/i', $key);
@@ -1077,6 +1086,8 @@ class TeamOversight_Account_Merge {
                     // 2.0.0. The accreditation count is set again below (rows by account and rows with none).
                     'team_email_changes' => 'Email changes recorded',
                     'team_accreditations' => 'VV accreditation rows',
+                    // 2.1.0.
+                    'team_program_emails' => 'Club Programs emails',
                 );
                 $key = isset($label[$short]) && $col !== 'granted_by' && $col !== 'actor_id' && $col !== 'marked_by' && $col !== 'removed_by' && $col !== 'changed_by' ? $label[$short] : 'Other club records (staff columns)';
                 $moves[$key] = (isset($moves[$key]) ? $moves[$key] : 0) + $n;

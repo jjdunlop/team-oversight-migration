@@ -720,6 +720,14 @@ class TeamOversight_Database {
             self::fill_email_seen_once();
         }
 
+        // 2.1.0: the Club Programs emails outbox (TeamOversight_Program_Emails::table_sql(), one row per email to one
+        // account), behind its SHOW TABLES check, so a normal load issues no CREATE.
+        if (class_exists('TeamOversight_Program_Emails') && method_exists('TeamOversight_Program_Emails', 'table_sql')
+            && !$wpdb->get_var("SHOW TABLES LIKE '{$wpdb->prefix}team_program_emails'")) {
+            require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
+            dbDelta(TeamOversight_Program_Emails::table_sql());
+        }
+
         // 1.87.0: from 2027 JPL and YSL are separate fee classes (club decision, 4 Nov 2026). The one-off data step
         // (TeamOversight_Fees::split_jpl_ysl()) runs once per site behind its own autoloaded flag (one option read
         // once done); a season keeps the one JPL/YSL class until the step has split it. Last, so every table it
@@ -1364,6 +1372,10 @@ class TeamOversight_Database {
         // 2.0.0: the email change journal.
         if (class_exists('TeamOversight_Email_Change')) {
             $tables['team_email_changes'] = TeamOversight_Email_Change::table_sql();
+        }
+        // 2.1.0: the Club Programs emails outbox.
+        if (class_exists('TeamOversight_Program_Emails') && method_exists('TeamOversight_Program_Emails', 'table_sql')) {
+            $tables['team_program_emails'] = TeamOversight_Program_Emails::table_sql();
         }
 
         require_once(ABSPATH . 'wp-admin/includes/upgrade.php');

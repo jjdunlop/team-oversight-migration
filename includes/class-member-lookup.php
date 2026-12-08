@@ -22,6 +22,9 @@ if (!defined('ABSPATH')) {
  * email saves through TeamOversight_Email_Change::change()), a Billing
  * email row when it differs from the account email, and the Email history
  * card from the change journal. Addresses never go in a URL.
+ *
+ * 2.1.0: the Profile card's Calendar row (Link made / No link yet) and, for
+ * administrators, Make a new link (TeamOversight_Calendar handles the post).
  */
 class TeamOversight_Member_Lookup {
 
@@ -263,6 +266,34 @@ class TeamOversight_Member_Lookup {
                 . ' ' . $form('start', 'Start them again', 'Only start club news again when the person has asked for it. Start sending them club news?');
         }
         return '<tr class="murvc-news-row"><th>Club news emails</th><td>' . $cell . '</td></tr>';
+    }
+
+    /**
+     * The Profile card's Calendar row (2.1.0): Link made or No link yet. With
+     * a link, administrators get Make a new link (for a member whose link
+     * was shared): admin-post TeamOversight_Calendar::ADMIN_ACTION, handled
+     * and logged by TeamOversight_Calendar::process_admin_reset(). The link
+     * itself is never shown here. '' when the calendar isn't in this build.
+     */
+    public static function calendar_row_html($user_id) {
+        $user_id = intval($user_id);
+        if ($user_id <= 0 || !class_exists('TeamOversight_Calendar') || !method_exists('TeamOversight_Calendar', 'has_link')
+            || !method_exists('TeamOversight_Calendar', 'process_admin_reset')) {
+            return '';
+        }
+        if (!TeamOversight_Calendar::has_link($user_id)) {
+            return '<tr class="murvc-calendar-row"><th>Calendar</th><td><span class="murvc-muted">No link yet</span></td></tr>';
+        }
+        $cell = 'Link made';
+        if (current_user_can('manage_options')) {
+            $confirm = 'Only make a new link when the member asks, for example because their link was shared. Their old link stops working, and they add the new one from the My calendar page. Make a new link?';
+            $cell .= ' <form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" class="murvc-news-form" onsubmit="return confirm(' . esc_attr(wp_json_encode($confirm)) . ');">'
+                . '<input type="hidden" name="action" value="' . esc_attr(TeamOversight_Calendar::ADMIN_ACTION) . '">'
+                . '<input type="hidden" name="user" value="' . $user_id . '">'
+                . '<input type="hidden" name="_wpnonce" value="' . esc_attr(wp_create_nonce(TeamOversight_Calendar::ADMIN_NONCE_PREFIX . $user_id)) . '">'
+                . '<button type="submit" class="button button-small">Make a new link</button></form>';
+        }
+        return '<tr class="murvc-calendar-row"><th>Calendar</th><td>' . $cell . '</td></tr>';
     }
 
     // ------------------------------------------------------------------
@@ -1164,6 +1195,7 @@ class TeamOversight_Member_Lookup {
                     <tr><th>Account created</th><td><?php echo esc_html(date('j M Y', strtotime($user->user_registered))); ?></td></tr>
                     <tr><th>Last login</th><td><?php echo $last_login ? esc_html(date('j M Y', intval($last_login))) : '<span class="murvc-muted">never</span>'; ?></td></tr>
                     <?php echo self::news_row_html($user->ID); // Built from escaped parts. ?>
+                    <?php echo self::calendar_row_html($user->ID); // 2.1.0, built from escaped parts. ?>
                 </table>
             </div>
 

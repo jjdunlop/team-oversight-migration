@@ -106,7 +106,29 @@ class TeamOversight_Program_Setup {
         'rev', 'prepared_product', 'past_products', 'days', 'slots', 'prices', 'player_name',
         'max_places', 'close_hours', 'close_at', 'tiers', 'blocks', 'booking_page', 'portal_page',
         'bookings_open', 'last_switch',
+        // 2.1.0: the Emails tab's Session details and the four Club Programs emails.
+        'venue', 'bring', 'good_to_know', 'mail_booked', 'mail_cancelled', 'mail_reminder', 'mail_venue',
     );
+
+    /**
+     * 2.1.0: the four emails' fields, each array(on, since, subject, heading,
+     * body): on a bool; since the time the switch was last turned on (0
+     * while off), stamped only by save_locked(); subject, heading and body
+     * plain text, '' meaning the built-in wording. Name => the email's name
+     * in log lines ("You're booked email switched on").
+     */
+    const MAIL_FIELDS = array(
+        'mail_booked' => 'You\'re booked',
+        'mail_cancelled' => 'Session cancelled',
+        'mail_reminder' => 'Reminder',
+        'mail_venue' => 'Venue changed',
+    );
+    const MAIL_KEYS = array('on', 'since', 'subject', 'heading', 'body');
+    const BRING_MAX = 500;
+    const GOOD_TO_KNOW_MAX = 800;
+    const MAIL_SUBJECT_MAX = 150;
+    const MAIL_HEADING_MAX = 120;
+    const MAIL_BODY_MAX = 4000;
 
     /** Request caches: the raw option, and get() per key. Dropped by flush_cache(). */
     private static $all = null;
@@ -158,7 +180,20 @@ class TeamOversight_Program_Setup {
             'portal_page' => 0,
             'bookings_open' => false,
             'last_switch' => array(),
+            // 2.1.0: no default venue, nothing to bring, every email off with the built-in wording.
+            'venue' => '',
+            'bring' => '',
+            'good_to_know' => '',
+            'mail_booked' => self::mail_default(),
+            'mail_cancelled' => self::mail_default(),
+            'mail_reminder' => self::mail_default(),
+            'mail_venue' => self::mail_default(),
         );
+    }
+
+    /** 2.1.0: an email's fields when nothing is stored: off, never switched on, the built-in wording. */
+    public static function mail_default() {
+        return array('on' => false, 'since' => 0, 'subject' => '', 'heading' => '', 'body' => '');
     }
 
     /**
@@ -311,8 +346,140 @@ class TeamOversight_Program_Setup {
                     : array(true, $bool, array());
             case 'last_switch':
                 return self::check_last_switch($value, $full);
+            case 'venue':
+                return self::check_venue($value, $full);
+            case 'bring':
+                return self::check_text_block($field, $value, self::BRING_MAX, $full);
+            case 'good_to_know':
+                return self::check_text_block($field, $value, self::GOOD_TO_KNOW_MAX, $full);
+            case 'mail_booked':
+            case 'mail_cancelled':
+            case 'mail_reminder':
+            case 'mail_venue':
+                return self::check_mail($field, $value, $full);
         }
         return array(false, null, array('There is no setup field called ' . sanitize_key($field) . '.'));
+    }
+
+    /**
+     * 2.1.0: the default venue, a venue code or '' (none). The structural
+     * pass checks the code's shape only; the full pass also needs it on the
+     * venue list (TeamOversight_Venues, read fresh) and not retired.
+     */
+    private static function check_venue($value, $full) {
+        if (!is_string($value)) {
+            return array(false, null, array('Default venue must be a venue code.'));
+        }
+        $code = trim($value);
+        if ($code === '') {
+            return array(true, '', array());
+        }
+        if (preg_match('/^[A-Z0-9]{2,6}$/D', $code) !== 1) {
+            return array(false, null, array('Default venue must be a venue code.'));
+        }
+        if ($full) {
+            if (!class_exists('TeamOversight_Venues')) {
+                return array(false, null, array('Default venue: the venue list isn\'t in this build.'));
+            }
+            TeamOversight_Venues::flush_cache();
+            if (!TeamOversight_Venues::exists($code)) {
+                return array(false, null, array('Default venue: ' . $code . ' isn\'t on the venue list.'));
+            }
+            if (!TeamOversight_Venues::is_active($code)) {
+                return array(false, null, array('Default venue: ' . $code . ' is retired. Choose another venue.'));
+            }
+        }
+        return array(true, $code, array());
+    }
+
+    /** Characters in a string (multibyte aware). */
+    private static function char_count($text) {
+        return function_exists('mb_strlen') ? mb_strlen((string) $text, 'UTF-8') : strlen((string) $text);
+    }
+
+    /** Line endings as \n. */
+    private static function unix_lines($text) {
+        return str_replace(array("\r\n", "\r"), "\n", (string) $text);
+    }
+
+    /**
+     * 2.1.0: What to bring and Good to know, plain text of at most $max
+     * characters ('' for none). The full pass refuses text that
+     * sanitize_textarea_field() would change (fields_from_post() already
+     * runs it, so only a hand-made save meets this).
+     */
+    private static function check_text_block($field, $value, $max, $full) {
+        if (!is_string($value)) {
+            return array(false, null, array(self::label($field) . ' must be text.'));
+        }
+        $text = trim(self::unix_lines($value));
+        if (self::char_count($text) > $max) {
+            return array(false, null, array(self::label($field) . ' can be at most ' . $max . ' characters (it has ' . self::char_count($text) . ').'));
+        }
+        if ($full && $text !== sanitize_textarea_field($text)) {
+            return array(false, null, array(self::label($field) . ' must be plain text.'));
+        }
+        return array(true, $text, array());
+    }
+
+    /**
+     * 2.1.0: one email's fields, array(on, since, subject, heading, body),
+     * always returned with all five keys in that order. A missing key reads
+     * as its default. since is a whole number from 0 (validate() never sees
+     * the stored value, and fields_from_post() never posts one: save_locked()
+     * stamps it). The full pass refuses any other key and text that
+     * sanitize_text_field() / sanitize_textarea_field() would change.
+     */
+    private static function check_mail($field, $value, $full) {
+        $name = self::label($field);
+        if (!is_array($value)) {
+            return array(false, null, array($name . ' must be a set of fields.'));
+        }
+        $problems = array();
+        if ($full && count(array_diff(array_map('strval', array_keys($value)), self::MAIL_KEYS)) > 0) {
+            $problems[] = $name . ' has fields other than on, subject, heading and message.';
+        }
+        $clean = self::mail_default();
+        if (array_key_exists('on', $value)) {
+            $on = self::boolish($value['on']);
+            if ($on === null) {
+                $problems[] = $name . ': on must be yes or no.';
+            } else {
+                $clean['on'] = $on;
+            }
+        }
+        if (array_key_exists('since', $value)) {
+            $since = self::whole($value['since']);
+            if ($since === null || $since < 0) {
+                $problems[] = $name . ': since must be a whole number of 0 or more.';
+            } else {
+                $clean['since'] = $since;
+            }
+        }
+        $limits = array('subject' => array('Subject', self::MAIL_SUBJECT_MAX), 'heading' => array('Heading', self::MAIL_HEADING_MAX), 'body' => array('Message', self::MAIL_BODY_MAX));
+        foreach ($limits as $part => $def) {
+            if (!array_key_exists($part, $value)) {
+                continue;
+            }
+            if (!is_string($value[$part])) {
+                $problems[] = $name . ': ' . strtolower($def[0]) . ' must be text.';
+                continue;
+            }
+            $text = $part === 'body' ? trim(self::unix_lines($value[$part])) : trim($value[$part]);
+            if (self::char_count($text) > $def[1]) {
+                $problems[] = $name . ': the ' . strtolower($def[0]) . ' can be at most ' . $def[1] . ' characters.';
+                continue;
+            }
+            if ($full && $text !== ($part === 'body' ? sanitize_textarea_field($text) : sanitize_text_field($text))) {
+                $problems[] = $name . ': the ' . strtolower($def[0]) . ' must be plain text.';
+                continue;
+            }
+            $clean[$part] = $text;
+        }
+        if (!empty($problems)) {
+            return array(false, null, $problems);
+        }
+        return array(true, $clean, array());
     }
 
     private static function label($field) {
@@ -333,6 +500,13 @@ class TeamOversight_Program_Setup {
             'portal_page' => 'Portal page',
             'bookings_open' => 'Bookings open',
             'last_switch' => 'Last switch',
+            'venue' => 'Default venue',
+            'bring' => 'What to bring',
+            'good_to_know' => 'Good to know',
+            'mail_booked' => 'You\'re booked email',
+            'mail_cancelled' => 'Session cancelled email',
+            'mail_reminder' => 'Reminder email',
+            'mail_venue' => 'Venue changed email',
         );
         return isset($labels[$field]) ? $labels[$field] : $field;
     }
@@ -1145,6 +1319,23 @@ class TeamOversight_Program_Setup {
         $base = $stored !== null ? $stored : self::defaults($key);
         list($old_clean) = self::validate($key, $base, false);
         $old = array_merge(self::defaults($key), $old_clean);
+        // 2.1.0 (spec 2.4.3): an email's since is stamped here, from the
+        // stored entry, never from what was posted: off to on is now, on to
+        // on keeps the stored time, any save that leaves it off is 0.
+        foreach (array_keys(self::MAIL_FIELDS) as $mail) {
+            if (!array_key_exists($mail, $clean)) {
+                continue;
+            }
+            $was_on = !empty($old[$mail]['on']);
+            $was_since = isset($old[$mail]['since']) ? intval($old[$mail]['since']) : 0;
+            if (empty($clean[$mail]['on'])) {
+                $clean[$mail]['since'] = 0;
+            } elseif ($was_on && $was_since > 0) {
+                $clean[$mail]['since'] = $was_since;
+            } else {
+                $clean[$mail]['since'] = time();
+            }
+        }
         $merged = $base;
         foreach ($clean as $field => $value) {
             $merged[$field] = $value;
@@ -1202,7 +1393,10 @@ class TeamOversight_Program_Setup {
             }
             TeamOversight_Log::add(self::LOG_TYPE, $line);
         }
-        return array('ok' => true, 'errors' => array(), 'rev' => $new_rev, 'notes' => $notes);
+        // 2.1.0: 'was' holds the saved fields' values before this save (as
+        // get() read them), so a caller can tell what moved (a default venue
+        // change moves the sessions that follow it).
+        return array('ok' => true, 'errors' => array(), 'rev' => $new_rev, 'notes' => $notes, 'was' => array_intersect_key($old, $clean));
     }
 
     /** "Name: setup saved: Field old -> new; ..." (lists shortened to counts past 500 characters). */
@@ -1213,6 +1407,16 @@ class TeamOversight_Program_Setup {
         foreach ($clean as $field => $value) {
             $was = array_key_exists($field, $old) ? $old[$field] : null;
             if ($was === $value) {
+                continue;
+            }
+            // 2.1.0: the Emails tab's fields are told in words, never as
+            // their text (an 800-character field would be cut).
+            $words = self::change_words($field, $was, $value);
+            if ($words !== null) {
+                foreach ($words as $phrase) {
+                    $full[] = $phrase;
+                    $short[] = $phrase;
+                }
                 continue;
             }
             $line = self::label($field) . ' ' . self::describe($field, $was) . ' -> ' . self::describe($field, $value);
@@ -1231,10 +1435,52 @@ class TeamOversight_Program_Setup {
         return $message;
     }
 
+    /**
+     * 2.1.0 (spec 2.4.6): the log phrases for the Emails tab's fields, or
+     * null for any other field. An email: "You're booked email switched on"
+     * (or off) and "Session cancelled wording changed" (a since that alone
+     * moved says nothing); What to bring changed; Good to know changed;
+     * Default venue changed OLD -> NEW (codes, none for no venue).
+     */
+    private static function change_words($field, $was, $value) {
+        if (array_key_exists($field, self::MAIL_FIELDS)) {
+            $was = is_array($was) ? $was : self::mail_default();
+            $value = is_array($value) ? $value : self::mail_default();
+            $out = array();
+            if (!empty($was['on']) !== !empty($value['on'])) {
+                $out[] = self::MAIL_FIELDS[$field] . ' email switched ' . (!empty($value['on']) ? 'on' : 'off');
+            }
+            foreach (array('subject', 'heading', 'body') as $part) {
+                if ((isset($was[$part]) ? (string) $was[$part] : '') !== (isset($value[$part]) ? (string) $value[$part] : '')) {
+                    $out[] = self::MAIL_FIELDS[$field] . ' wording changed';
+                    break;
+                }
+            }
+            return $out;
+        }
+        if ($field === 'bring' || $field === 'good_to_know') {
+            return (string) $was !== (string) $value ? array(self::label($field) . ' changed') : array();
+        }
+        if ($field === 'venue') {
+            return (string) $was !== (string) $value ? array('Default venue changed ' . self::describe($field, $was) . ' -> ' . self::describe($field, $value)) : array();
+        }
+        return null;
+    }
+
     /** A field's value in words for the log (structurally clean values). */
     private static function describe($field, $value) {
         if (is_bool($value)) {
             return $value ? 'yes' : 'no';
+        }
+        // 2.1.0: never the text itself.
+        if ($field === 'venue') {
+            return (is_string($value) && $value !== '') ? $value : 'none';
+        }
+        if ($field === 'bring' || $field === 'good_to_know') {
+            return (is_string($value) && $value !== '') ? 'set' : 'none';
+        }
+        if (array_key_exists($field, self::MAIL_FIELDS)) {
+            return (is_array($value) && !empty($value['on'])) ? 'on' : 'off';
         }
         if (!is_array($value)) {
             if (in_array($field, array('prepared_product', 'booking_page', 'portal_page'), true)) {
@@ -1307,9 +1553,14 @@ class TeamOversight_Program_Setup {
     /**
      * The boxes that save fields (1.86.0, club 4: Booking, Standard price,
      * Discounts, Blocks; days, times and places are given when sessions
-     * are added), and the product actions (design 6.4, 6.5).
+     * are added), and the product actions (design 6.4, 6.5). 2.1.0: the
+     * Emails tab's boxes (EMAIL_BOXES: Session details and the four emails)
+     * post here too and come back to the Emails tab.
      */
-    const BOXES = array('booking', 'price', 'tiers', 'blocks');
+    const BOXES = array('booking', 'price', 'tiers', 'blocks', 'details', 'mail_booked', 'mail_cancelled', 'mail_reminder', 'mail_venue');
+    const EMAIL_BOXES = array('details', 'mail_booked', 'mail_cancelled', 'mail_reminder', 'mail_venue');
+    /** 2.1.0: the Session details box's tick, posted '1' when ticked (drawn only while Venue changed is on). */
+    const NOTIFY_FIELD = 'notify_venue';
     /** A post from a box that left the tab in 1.86.0 (a page opened before it) is refused, C9. */
     const OLD_BOXES = array('slots', 'prices');
     const OLD_BOX_REFUSAL = 'Days and times are set on the Sessions tab now, and the standard price in the Standard price box. Nothing was saved.';
@@ -1405,33 +1656,83 @@ class TeamOversight_Program_Setup {
         check_admin_referer('murvc_program_setup_' . $key);
         $post = wp_unslash($_POST);
         $result = self::process_post(is_array($post) ? $post : array(), get_current_user_id());
+        // 2.1.0: the flash carries its tab (and the box and, after a refused
+        // save, what was typed), and the redirect goes to that tab.
+        $tab = isset($result['tab']) && $result['tab'] !== '' ? $result['tab'] : 'setup';
         set_transient(self::FLASH_PREFIX . get_current_user_id(), array(
             'key' => $key,
+            'tab' => $tab,
+            'box' => isset($result['box']) ? $result['box'] : '',
             'ok' => !empty($result['ok']),
             'messages' => isset($result['messages']) ? $result['messages'] : array(),
             'notes' => isset($result['notes']) ? $result['notes'] : array(),
             'links' => isset($result['links']) ? $result['links'] : array(),
+            'typed' => isset($result['typed']) ? $result['typed'] : null,
         ), 300);
         $anchor = isset($result['anchor']) && $result['anchor'] !== '' ? '#' . $result['anchor'] : '';
-        wp_safe_redirect(admin_url('admin.php?page=club-programs-' . $key . '&tab=setup') . $anchor);
+        wp_safe_redirect(self::return_url($key, $tab) . $anchor);
         exit;
+    }
+
+    /**
+     * 2.1.0 (spec 2.4.6): the tab a box's post comes back to: the Session
+     * details box and the four email boxes go to the Emails tab, every other
+     * box and every product action to the Setup tab. Pure.
+     */
+    public static function tab_for_box($box) {
+        return (is_string($box) && in_array($box, self::EMAIL_BOXES, true)) ? 'emails' : 'setup';
+    }
+
+    /** 2.1.0: the program page's tab a post comes back to. */
+    public static function return_url($key, $tab) {
+        return admin_url('admin.php?page=club-programs-' . sanitize_key((string) $key) . '&tab=' . ($tab === 'emails' ? 'emails' : 'setup'));
+    }
+
+    /**
+     * 2.1.0: the signed-in user's Setup flash for one tab. Returns the flash
+     * array and deletes it only when its tab is $tab (a flash from before
+     * 2.1.0 has no tab and is the Setup tab's); any other tab's flash is
+     * left for that tab and null returned. A flash for another program is
+     * used up and null returned, as render_tab() always did.
+     */
+    public static function take_flash($key, $tab) {
+        $name = self::FLASH_PREFIX . get_current_user_id();
+        $flash = get_transient($name);
+        if (!is_array($flash)) {
+            return null;
+        }
+        $flash_tab = (isset($flash['tab']) && is_string($flash['tab']) && $flash['tab'] !== '') ? $flash['tab'] : 'setup';
+        if ($flash_tab !== (string) $tab) {
+            return null;
+        }
+        delete_transient($name);
+        if (!isset($flash['key']) || $flash['key'] !== (string) $key) {
+            return null;
+        }
+        return $flash;
     }
 
     /**
      * One Setup post ($post unslashed): a box saves its own fields against
      * the posted rev; a product action runs with it. Returns array(ok,
      * messages, notes (1.86.0: the committee's dip notes, shown apart),
-     * links, anchor). Callable from tests.
+     * links, anchor). Callable from tests. 2.1.0: also tab (tab_for_box()),
+     * box and typed (after a refused Emails tab save, what was typed, so the
+     * box refills and typed wording is never lost; else null).
      */
     public static function process_post(array $post, $user_id) {
         $key = isset($post['key']) && is_scalar($post['key']) ? sanitize_key($post['key']) : '';
         $rev = isset($post['rev']) && is_scalar($post['rev']) ? (string) $post['rev'] : '';
-        $out = array('ok' => false, 'messages' => array(), 'notes' => array(), 'links' => array(), 'anchor' => '');
+        $box = isset($post['box']) && is_scalar($post['box']) ? sanitize_key($post['box']) : '';
+        $out = array('ok' => false, 'messages' => array(), 'notes' => array(), 'links' => array(), 'anchor' => '',
+            'tab' => self::tab_for_box($box), 'box' => $box, 'typed' => null);
+        if (in_array($box, self::EMAIL_BOXES, true)) {
+            $out['typed'] = self::typed_from_post($box, $post);
+        }
         if (!user_can(intval($user_id), 'manage_options') || intval($user_id) !== get_current_user_id()) {
             $out['messages'][] = 'Only the committee can change a program\'s setup.';
             return $out;
         }
-        $box = isset($post['box']) && is_scalar($post['box']) ? sanitize_key($post['box']) : '';
         $do = isset($post['do']) && is_scalar($post['do']) ? sanitize_key($post['do']) : '';
         if (in_array($box, self::OLD_BOXES, true)) {
             $out['anchor'] = 'price';
@@ -1477,6 +1778,26 @@ class TeamOversight_Program_Setup {
                     $out['messages'][] = 'Sold individually wasn\'t updated on the program\'s products: someone else is saving. Save the box again.';
                 } elseif (is_array($notes)) {
                     $out['messages'] = array_merge($out['messages'], $notes);
+                }
+            }
+            if ($out['ok']) {
+                $out['typed'] = null;
+            }
+            // 2.1.0 (spec 2.4.2, 2.7.6): every Session details save raises the
+            // calendar version; a default venue change moves the sessions that
+            // follow it, says how many, and (ticked, Venue changed on) tells
+            // their booked members, after the lock is released.
+            if ($out['ok'] && $box === 'details') {
+                if (class_exists('TeamOversight_Calendar') && method_exists('TeamOversight_Calendar', 'bump_version')) {
+                    TeamOversight_Calendar::bump_version();
+                }
+                $was = (isset($result['was']['venue']) && is_string($result['was']['venue'])) ? $result['was']['venue'] : '';
+                $now = isset($fields['venue']) ? (string) $fields['venue'] : $was;
+                if ($was !== $now) {
+                    $notify = isset($post[self::NOTIFY_FIELD]) && is_scalar($post[self::NOTIFY_FIELD]) && (string) $post[self::NOTIFY_FIELD] === '1';
+                    foreach (self::default_venue_moved($key, $now, $notify, $was) as $line) {
+                        $out['messages'][] = $line;
+                    }
                 }
             }
             return $out;
@@ -1638,8 +1959,141 @@ class TeamOversight_Program_Setup {
                     $blocks[] = array('name' => $name, 'from' => $from, 'to' => $to);
                 }
                 return array('blocks' => $blocks);
+            case 'details':
+                // 2.1.0: the default venue (a code or '' for none) and the two texts.
+                return array(
+                    'venue' => strtoupper(sanitize_text_field($scalar('venue'))),
+                    'bring' => self::posted_text_block($post, 'bring'),
+                    'good_to_know' => self::posted_text_block($post, 'good_to_know'),
+                );
+            case 'mail_booked':
+            case 'mail_cancelled':
+            case 'mail_reminder':
+            case 'mail_venue':
+                // 2.1.0: on, subject, heading and message; wording identical to
+                // the built-in text is stored as '' (TeamOversight_Email::collect_wording()).
+                // A posted since is never read: save_locked() stamps it.
+                $posted = array(
+                    'subject' => isset($post['subject']) && is_scalar($post['subject']) ? (string) $post['subject'] : '',
+                    'heading' => isset($post['heading']) && is_scalar($post['heading']) ? (string) $post['heading'] : '',
+                    'body' => isset($post['body']) && is_scalar($post['body']) ? self::unix_lines((string) $post['body']) : '',
+                );
+                $event = self::builtin_wording($box);
+                if (class_exists('TeamOversight_Email') && method_exists('TeamOversight_Email', 'collect_wording')) {
+                    list($subject, $heading, $body) = TeamOversight_Email::collect_wording($posted, $event);
+                } else {
+                    $subject = sanitize_text_field($posted['subject']);
+                    $heading = sanitize_text_field($posted['heading']);
+                    $body = sanitize_textarea_field($posted['body']);
+                }
+                return array($box => array(
+                    'on' => $scalar('on') === '1' ? '1' : '0',
+                    'subject' => trim((string) $subject),
+                    'heading' => trim((string) $heading),
+                    'body' => trim(self::unix_lines((string) $body)),
+                ));
         }
         return array();
+    }
+
+    /** 2.1.0: a posted text box as plain text, unslashed already, line endings \n, trimmed. */
+    private static function posted_text_block(array $post, $name) {
+        $value = isset($post[$name]) && is_scalar($post[$name]) ? self::unix_lines((string) $post[$name]) : '';
+        return trim(sanitize_textarea_field($value));
+    }
+
+    /**
+     * 2.1.0: an email box's built-in wording, array(subject, heading, body),
+     * from TeamOversight_Program_Emails::get_events() (kind => array with
+     * subject, heading and body; the kinds are booked, cancelled, reminder
+     * and venue) when that class has it, else empty strings (nothing typed
+     * is then taken for the built-in text).
+     */
+    public static function builtin_wording($box) {
+        $out = array('subject' => '', 'heading' => '', 'body' => '');
+        $box = (string) $box;
+        if (!array_key_exists($box, self::MAIL_FIELDS) || !class_exists('TeamOversight_Program_Emails') || !method_exists('TeamOversight_Program_Emails', 'get_events')) {
+            return $out;
+        }
+        try {
+            $events = TeamOversight_Program_Emails::get_events();
+        } catch (\Throwable $e) {
+            return $out;
+        }
+        $kind = substr($box, strlen('mail_'));
+        if (!is_array($events) || !isset($events[$kind]) || !is_array($events[$kind])) {
+            return $out;
+        }
+        foreach (array_keys($out) as $part) {
+            if (isset($events[$kind][$part]) && is_string($events[$kind][$part])) {
+                $out[$part] = $events[$kind][$part];
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * 2.1.0: what an Emails tab box's post typed, as plain text, for the
+     * flash after a refused save (the box refills from it). The details box:
+     * venue, bring, good_to_know and the tick; an email box: on, subject,
+     * heading and body as typed (not blanked to the built-in wording).
+     */
+    public static function typed_from_post($box, array $post) {
+        $scalar = function ($name) use ($post) {
+            return isset($post[$name]) && is_scalar($post[$name]) ? (string) $post[$name] : '';
+        };
+        if ($box === 'details') {
+            return array(
+                'venue' => strtoupper(sanitize_text_field($scalar('venue'))),
+                'bring' => self::posted_text_block($post, 'bring'),
+                'good_to_know' => self::posted_text_block($post, 'good_to_know'),
+                self::NOTIFY_FIELD => $scalar(self::NOTIFY_FIELD) === '1' ? '1' : '0',
+            );
+        }
+        if (array_key_exists((string) $box, self::MAIL_FIELDS)) {
+            return array(
+                'on' => $scalar('on') === '1' ? '1' : '0',
+                'subject' => sanitize_text_field($scalar('subject')),
+                'heading' => sanitize_text_field($scalar('heading')),
+                'body' => sanitize_textarea_field(self::unix_lines($scalar('body'))),
+            );
+        }
+        return null;
+    }
+
+    /**
+     * 2.1.0 (spec 2.4.2, 2.7.6): after a Session details save that changed
+     * the default venue (the setup lock already released): the sentence
+     * saying how many sessions from today on follow it, and, when $notify
+     * (the form's tick) and the Venue changed email is on, the action
+     * murvc_program_sessions_venue_changed for those of them with paid
+     * bookings (not cancelled, not in the Bin). Returns the sentences.
+     */
+    private static function default_venue_moved($key, $venue, $notify, $was = '') {
+        if (!class_exists('TeamOversight_Program_Sessions') || !method_exists('TeamOversight_Program_Sessions', 'following_venue_sessions')) {
+            return array();
+        }
+        $rows = TeamOversight_Program_Sessions::following_venue_sessions($key);
+        $n = count($rows);
+        if ($n === 0) {
+            return array('No sessions from today on follow the default venue.');
+        }
+        $name = ($venue !== '' && class_exists('TeamOversight_Venues')) ? TeamOversight_Venues::name($venue) : '';
+        if ($venue === '' || $name === '') {
+            $lines = array($n === 1 ? '1 session from today on follows the default venue and now has no venue.' : $n . ' sessions from today on follow the default venue and now have no venue.');
+        } else {
+            $lines = array($n === 1 ? '1 session from today on follows the default venue and is now at ' . $name . '.' : $n . ' sessions from today on follow the default venue and are now at ' . $name . '.');
+        }
+        $setup = self::get($key);
+        if ($notify && !empty($setup['mail_venue']['on'])) {
+            $vids = TeamOversight_Program_Sessions::booked_variation_ids($rows);
+            if (!empty($vids)) {
+                // 2.1.0 review: each one was at the old default before (variation id => code).
+                do_action('murvc_program_sessions_venue_changed', (string) $key, $vids, time(), array_fill_keys(array_map('intval', $vids), (string) $was));
+                $lines[] = 'Their booked members are emailed about it in 10 minutes.';
+            }
+        }
+        return $lines;
     }
 
     /**
@@ -1679,7 +2133,8 @@ class TeamOversight_Program_Setup {
         return $rows;
     }
 
-    private static function tab_styles() {
+    /** The Setup tab's styles (2.1.0: public, so the Emails tab's boxes look the same). */
+    public static function tab_styles() {
         return '<style>
         .murvc-setup-tab { max-width: 980px; }
         .murvc-setup-box { background: #fff; border: 1px solid #ccd0d4; border-radius: 4px; padding: 12px 18px; margin: 15px 0 20px; }
@@ -1776,8 +2231,12 @@ class TeamOversight_Program_Setup {
         return $out . '</ol></div>';
     }
 
-    /** A box's form: admin-post, the program key, the box, the rev and the program's nonce. */
-    private static function form_open($key, $field, $value, $rev, $attrs = '') {
+    /**
+     * A box's form: admin-post, the program key, the box, the rev and the
+     * program's nonce. 2.1.0: public, so the Emails tab's forms post the
+     * same way (form_open($key, 'box', 'details', $rev)).
+     */
+    public static function form_open($key, $field, $value, $rev, $attrs = '') {
         return '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '"' . $attrs . '>'
             . '<input type="hidden" name="action" value="murvc_program_setup">'
             . '<input type="hidden" name="key" value="' . esc_attr($key) . '">'
@@ -1813,13 +2272,8 @@ class TeamOversight_Program_Setup {
             return '';
         }
         $user_id = get_current_user_id();
-        $flash = get_transient(self::FLASH_PREFIX . $user_id);
-        if (is_array($flash)) {
-            delete_transient(self::FLASH_PREFIX . $user_id);
-            if (!isset($flash['key']) || $flash['key'] !== $key) {
-                $flash = null;
-            }
-        }
+        // 2.1.0: only the Setup tab's own flash; an Emails tab flash waits for that tab.
+        $flash = self::take_flash($key, 'setup');
         $setup = self::get($key);
         $rev = intval($setup['rev']);
         $out = self::tab_styles() . '<div class="murvc-setup-tab">';
@@ -1919,6 +2373,69 @@ class TeamOversight_Program_Setup {
                 'Every new session starts at this price, and saving it updates every session from today on that follows it. A session given its own price on the Sessions tab keeps it.')
             . '</tbody></table>' . self::price_sessions_note($key)
             . '<p><button type="submit" class="button button-primary">Save standard price</button></p></form></div>';
+    }
+
+    /**
+     * 2.1.0 (spec 2.4.2): the Session details box for the Emails tab
+     * (TeamOversight_Program_Emails::render_tab() draws it; the class's
+     * tab_styles() style it). Posts box=details to admin-post
+     * murvc_program_setup like every Setup box: Default venue (the venues
+     * not retired, or none; a stored code that is retired is still listed
+     * so a save never changes it unasked), What to bring, Good to know, and
+     * while the Venue changed email is on the tick NOTIFY_FIELD, ticked.
+     * $typed: the flash's typed values after a refused save (take_flash()
+     * with tab emails and box details), else null. manage_options only.
+     */
+    public static function details_box($key, $typed = null) {
+        $key = (string) $key;
+        if (!current_user_can('manage_options') || !is_array(TeamOversight_Programs::get_program($key))) {
+            return '';
+        }
+        $setup = self::get($key);
+        $rev = intval($setup['rev']);
+        $typed = is_array($typed) ? $typed : null;
+        $venue = $typed !== null && isset($typed['venue']) ? (string) $typed['venue'] : (string) $setup['venue'];
+        $bring = $typed !== null && isset($typed['bring']) ? (string) $typed['bring'] : (string) $setup['bring'];
+        $good = $typed !== null && isset($typed['good_to_know']) ? (string) $typed['good_to_know'] : (string) $setup['good_to_know'];
+        $notify = $typed !== null && isset($typed[self::NOTIFY_FIELD]) ? $typed[self::NOTIFY_FIELD] === '1' : true;
+
+        $choices = array();
+        if (class_exists('TeamOversight_Venues')) {
+            foreach (TeamOversight_Venues::active() as $code => $row) {
+                $choices[$code] = $row['name'];
+            }
+            if ((string) $setup['venue'] !== '' && !isset($choices[$setup['venue']]) && TeamOversight_Venues::exists($setup['venue'])) {
+                // 2.1.0 review: a save refuses a retired venue, so say it must be changed first.
+                $choices[$setup['venue']] = TeamOversight_Venues::name($setup['venue']) . ' (retired: choose another to save)';
+            }
+        }
+        $select = '<select name="venue" id="murvc-default-venue"><option value="">None</option>';
+        foreach ($choices as $code => $name) {
+            $select .= '<option value="' . esc_attr($code) . '"' . selected($venue, (string) $code, false) . '>' . esc_html($name) . '</option>';
+        }
+        $select .= '</select>';
+        $tick = '';
+        if (!empty($setup['mail_venue']['on'])) {
+            // 2.1.0 review (spec 2.4.2): the tick says how many members are booked on the sessions
+            // that follow the default venue, the ones a change of it moves.
+            $members = 0;
+            if (class_exists('TeamOversight_Program_Sessions') && method_exists('TeamOversight_Program_Sessions', 'booked_member_count')) {
+                $members = TeamOversight_Program_Sessions::booked_member_count(TeamOversight_Program_Sessions::following_venue_sessions($key));
+            }
+            $words = $members === 0 ? 'Email the booked members of sessions that move (nobody is booked on them yet)'
+                : ($members === 1 ? 'Email the 1 booked member of the sessions that move' : 'Email the ' . $members . ' booked members of the sessions that move');
+            $tick = '<p><input type="hidden" name="' . esc_attr(self::NOTIFY_FIELD) . '" value="0"><label><input type="checkbox" name="' . esc_attr(self::NOTIFY_FIELD) . '" value="1"' . checked($notify, true, false) . '> ' . esc_html($words) . '</label></p>';
+        }
+        return '<div class="murvc-setup-box" id="details"><h2>Session details</h2>' . self::form_open($key, 'box', 'details', $rev)
+            . '<table class="murvc-setup-rows"><tbody>'
+            . self::field_row('<label for="murvc-default-venue">Default venue</label>', $select,
+                'Sessions follow this venue unless one is given its own on the Sessions tab. Add venues on Club Membership → Calendar.')
+            . self::field_row('<label for="murvc-bring">What to bring</label>', '<textarea name="bring" id="murvc-bring" rows="4" cols="60" maxlength="' . self::BRING_MAX . '">' . esc_textarea($bring) . '</textarea>',
+                'One item a line, at most ' . self::BRING_MAX . ' characters. The emails and the calendar show it.')
+            . self::field_row('<label for="murvc-good-to-know">Good to know</label>', '<textarea name="good_to_know" id="murvc-good-to-know" rows="5" cols="60" maxlength="' . self::GOOD_TO_KNOW_MAX . '">' . esc_textarea($good) . '</textarea>',
+                'At most ' . self::GOOD_TO_KNOW_MAX . ' characters. The emails and the calendar show it.')
+            . '</tbody></table>' . $tick
+            . '<p><button type="submit" class="button button-primary">Save session details</button></p></form></div>';
     }
 
     /** 1.99.5: the Standard price box's read-only sentences about the sessions from today on ('' when there are none). */

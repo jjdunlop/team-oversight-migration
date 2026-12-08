@@ -2,7 +2,7 @@
 /**
  * Plugin Name: MURVC Club Manager
  * Description: MURVC club management: membership tiers and reporting (Club Membership), VVL trials, selections, assignments, fees and readiness (VVL Oversight), casual program attendance (Club Programs), coach profiles (Coaches), the club's policies and AGM papers (Club documents), and the Keep it up volleyball game with its members' leaderboard.
- * Version: 2.0.6
+ * Version: 2.1.0
  * Author: MURVC
  * Requires at least: 5.0
  * Requires PHP: 7.4
@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('TEAM_OVERSIGHT_VERSION', '2.0.6');
+define('TEAM_OVERSIGHT_VERSION', '2.1.0');
 define('TEAM_OVERSIGHT_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('TEAM_OVERSIGHT_PLUGIN_URL', plugin_dir_url(__FILE__));
 
@@ -28,6 +28,11 @@ function team_oversight_activate() {
     if (class_exists('TeamOversight_Mailouts')) {
         TeamOversight_Mailouts::heal_schedule(true);
         TeamOversight_Mailouts::ensure_secret();
+    }
+    // 2.1.0: the club calendar's signing key, made once and never replaced.
+    require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-calendar.php';
+    if (class_exists('TeamOversight_Calendar') && method_exists('TeamOversight_Calendar', 'ensure_secret')) {
+        TeamOversight_Calendar::ensure_secret();
     }
 }
 
@@ -49,6 +54,9 @@ function team_oversight_deactivate() {
     // 1.97.0: Club mailouts' five-minute sender. A mailout still sending waits; once the plugin is back,
     // activation and the first request after it (TeamOversight_Mailouts::heal_schedule()) schedule it again.
     wp_clear_scheduled_hook('murvc_mailout_tick');
+    // 2.1.0: the Club Programs emails' five-minute tick. Rows still queued wait; once the plugin is back the tick
+    // is scheduled again on init, and each row is judged again at send time.
+    wp_clear_scheduled_hook('murvc_program_mail_tick');
 }
 
 function team_oversight_create_tables() {
@@ -294,6 +302,11 @@ function team_oversight_create_tables() {
     // 2.0.0: the email change journal (one row per change of an account's email and what followed it).
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-email-change.php';
     $tables['team_email_changes'] = TeamOversight_Email_Change::table_sql();
+    // 2.1.0: the Club Programs emails outbox (one row per email to one account).
+    require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-program-emails.php';
+    if (class_exists('TeamOversight_Program_Emails') && method_exists('TeamOversight_Program_Emails', 'table_sql')) {
+        $tables['team_program_emails'] = TeamOversight_Program_Emails::table_sql();
+    }
 
     require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
 
@@ -350,6 +363,12 @@ function team_oversight_init() {
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-program-booking.php';
     // 1.99.8: the way back through the yearly profile step (the step's redirect, the save, the register page's login links).
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-way-back.php';
+    // 2.1.0: the club calendar (one private feed per account, the My calendar page, Club Membership → Calendar), the club
+    // venue list, the Club Programs calendar reader and source, and the Club Programs booking emails with their outbox.
+    require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-venues.php';
+    require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-calendar.php';
+    require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-program-calendar.php';
+    require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-program-emails.php';
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-committee-access.php';
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-coach-portal.php';
     // 1.91.0: club transfer limits (per team and club-wide), the coach portal's check, exceptions, the Configuration box.
@@ -491,6 +510,14 @@ function team_oversight_init() {
     TeamOversight_Program_Booking::register_hooks();
     // 1.99.8: a member sent to confirm their profile for the year comes back to the page they asked for; added once.
     TeamOversight_Way_Back::register_hooks();
+    // 2.1.0: the venue list's admin-post handler; the calendar's feed, page, settings and cache drops; the Club Programs
+    // calendar source; the Club Programs emails' queuing hooks and five-minute tick. Each static and added once; a class
+    // missing or without the method registers nothing.
+    foreach (array('TeamOversight_Venues', 'TeamOversight_Calendar', 'TeamOversight_Program_Calendar', 'TeamOversight_Program_Emails') as $calendar_class) {
+        if (class_exists($calendar_class) && method_exists($calendar_class, 'register_hooks')) {
+            call_user_func(array($calendar_class, 'register_hooks'));
+        }
+    }
     new TeamOversight_Payments();
     new TeamOversight_Readiness();
     

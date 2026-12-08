@@ -49,7 +49,7 @@ class TeamOversight_Program_Sessions {
     /** 1.86.0 (club 4): session times in one series (each a start, an end and places). */
     const MAX_TIMES = 4;
     /** 1.86.0 (C10): the shape of a stored series; a preview kept by an older version reads as expired. */
-    const SERIES_VERSION = 2;
+    const SERIES_VERSION = 3;
     /** Design 4.2 step 5: the flash after a post. */
     const FLASH_TTL = 300;
     /** Design 4.3: the cancel reason's length. */
@@ -66,7 +66,7 @@ class TeamOversight_Program_Sessions {
     const NONCE_PREFIX = 'murvc_sessions_';
     const ACTION_FIELD = 'murvc_sessions_action';
     const NONCE_FIELD = 'murvc_sessions_nonce';
-    const ACTIONS = array('preview', 'create', 'close', 'reopen', 'cancel', 'undo_cancel', 'places', 'price');
+    const ACTIONS = array('preview', 'create', 'close', 'reopen', 'cancel', 'undo_cancel', 'places', 'price', 'venue');
 
     /** Variation meta (design 3.4). */
     const META_DATE = '_murvc_session_date';
@@ -86,6 +86,20 @@ class TeamOversight_Program_Sessions {
      * session made before 1.99.5 follows: nothing is written at load.
      */
     const META_OWN_PRICE = '_murvc_session_own_price';
+    /**
+     * 2.1.0 (spec 2.7): a venue code (TeamOversight_Venues) when the session
+     * has its own venue; absent or '' = it follows the program's default
+     * venue (the setup's venue), the 1.99.5 price model. Every session made
+     * before 2.1.0 follows: nothing is written at load. session_venue() is
+     * the ONE reading.
+     */
+    const META_VENUE = '_murvc_session_venue';
+    /**
+     * 2.1.0 (spec 2.6.3): when the session was cancelled (time()), written
+     * with the cancel and deleted by Undo; the Session cancelled email's
+     * rows carry it as their stamp, so an undone cancel sends nothing.
+     */
+    const META_CANCELLED_AT = '_murvc_session_cancelled_at';
 
     const LOCK_BUSY = 'Someone else is changing these sessions. Try again in a minute.';
     const NOT_OURS = 'That session isn\'t one of this program\'s.';
@@ -289,7 +303,9 @@ class TeamOversight_Program_Sessions {
      * end (1.86.0, '' for an older session: see session_end()), capacity,
      * state, cancelled_on, cancel_reason, series, stock (int or null),
      * price, own_price (1.99.5: true only when META_OWN_PRICE is '1'),
-     * date_label, time_label). A row with no session date is kept: the
+     * date_label, time_label, venue (2.1.0: the session's own venue code,
+     * '' when it follows the default; read it through session_venue()),
+     * cancelled_at (2.1.0: the cancel's time, 0 when none)). A row with no session date is kept: the
      * generator ignores it, the guard does not.
      */
     public static function children($product_id) {
@@ -313,6 +329,8 @@ class TeamOversight_Program_Sessions {
             'own_price' => self::META_OWN_PRICE,
             'date_label' => 'attribute_date',
             'time_label' => 'attribute_time',
+            'venue' => self::META_VENUE,
+            'cancelled_at' => self::META_CANCELLED_AT,
         );
         $columns = array();
         foreach ($keys as $alias => $meta_key) {
@@ -353,9 +371,44 @@ class TeamOversight_Program_Sessions {
                 'own_price' => $row->own_price !== null && trim((string) $row->own_price) === '1',
                 'date_label' => $row->date_label !== null ? (string) $row->date_label : '',
                 'time_label' => $row->time_label !== null ? (string) $row->time_label : '',
+                'venue' => $row->venue !== null ? trim((string) $row->venue) : '',
+                'cancelled_at' => ($row->cancelled_at !== null && ctype_digit(trim((string) $row->cancelled_at))) ? intval(trim((string) $row->cancelled_at)) : 0,
             );
         }
         return $out;
+    }
+
+    /**
+     * 2.1.0 (spec 2.7.2): the ONE reading of a session's venue: the row's
+     * own code (children()'s venue), else the program's default venue (the
+     * setup's venue), else ''. A retired venue still resolves (the code
+     * stays on the list); the caller prints it with TeamOversight_Venues.
+     */
+    public static function session_venue(array $row, $key) {
+        $own = isset($row['venue']) && is_string($row['venue']) ? trim($row['venue']) : '';
+        if ($own !== '') {
+            return $own;
+        }
+        return self::default_venue($key);
+    }
+
+    /** 2.1.0: the program's default venue code from its setup ('' for none). */
+    public static function default_venue($key) {
+        if (!class_exists('TeamOversight_Program_Setup')) {
+            return '';
+        }
+        $setup = TeamOversight_Program_Setup::get((string) $key);
+        return (isset($setup['venue']) && is_string($setup['venue'])) ? $setup['venue'] : '';
+    }
+
+    /** 2.1.0: a venue code's name for the Sessions tab ('' for none; the code itself when the list doesn't know it). */
+    public static function venue_name($code) {
+        $code = (string) $code;
+        if ($code === '') {
+            return '';
+        }
+        $name = class_exists('TeamOversight_Venues') ? TeamOversight_Venues::name($code) : '';
+        return $name !== '' ? $name : $code;
     }
 
     /** "2027-01-24|17:00": a session is (product, date, slot) (design 3.4). */
@@ -804,6 +857,8 @@ class TeamOversight_Program_Sessions {
             'last' => $text(isset($input['last']) ? $input['last'] : ''),
             'skips' => is_scalar(isset($input['skips']) ? $input['skips'] : '') ? TeamOversight_Log::cut_bytes(isset($input['skips']) ? $input['skips'] : '', 2000) : '',
             'price' => $text(isset($input['price']) ? $input['price'] : ''),
+            // 2.1.0: a venue code, or '' for the program's venue.
+            'venue' => strtoupper($text(isset($input['venue']) ? $input['venue'] : '', 6)),
         );
         if (isset($input['times']) && is_array($input['times'])) {
             foreach ($input['times'] as $row) {
@@ -826,8 +881,11 @@ class TeamOversight_Program_Sessions {
      * (start, end, places; one to MAX_TIMES rows, blank rows dropped),
      * first, last, skips (a date a line), price (read only from the
      * committee, manage_options: blank = the standard price; anyone else
-     * gets the standard price and a posted one is ignored). Returns
-     * array($series, $errors); $series is null when there is any error.
+     * gets the standard price and a posted one is ignored), venue (2.1.0:
+     * a venue code on the list and not retired, or '' for the program's
+     * venue; the program's own default venue typed as a code follows it
+     * too). Returns array($series, $errors); $series is null when there is
+     * any error.
      */
     public static function check_series($key, array $input, $user_id) {
         $key = (string) $key;
@@ -966,6 +1024,23 @@ class TeamOversight_Program_Sessions {
             }
         }
 
+        // 2.1.0 (spec 2.7.3): the venue. '' follows the program's venue (read fresh, as the
+        // standard price is, so a preview and its Create agree on it); another code is the
+        // sessions' own and must be on the list and not retired.
+        list($venue_read, $default_venue) = self::fresh_default_venue($key);
+        $venue = $input['venue'];
+        if (!$venue_read) {
+            $errors[] = 'The setup couldn\'t be read. Try again.';
+        } elseif ($venue !== '') {
+            if (!class_exists('TeamOversight_Venues') || !TeamOversight_Venues::valid_code($venue) || !TeamOversight_Venues::exists($venue)) {
+                $errors[] = 'Choose a venue from the list.';
+            } elseif (!TeamOversight_Venues::is_active($venue)) {
+                $errors[] = 'That venue is retired. Choose another.';
+            } elseif ($venue === $default_venue) {
+                $venue = '';
+            }
+        }
+
         if (!empty($errors)) {
             return array(null, array_values(array_unique($errors)));
         }
@@ -984,6 +1059,9 @@ class TeamOversight_Program_Sessions {
             'skips' => $skips,
             'price' => $price,
             'standard' => $standard_cents !== null ? TeamOversight_Program_Setup::cents_text($standard_cents) : '',
+            // 2.1.0: '' = the sessions follow the program's venue (default_venue, as it was when checked).
+            'venue' => $venue,
+            'default_venue' => $default_venue,
             'made_at' => current_time('mysql'),
         );
         $outcome = self::series_outcome($series, array());
@@ -1078,9 +1156,11 @@ class TeamOversight_Program_Sessions {
      * Design 4.2: a hash of (product id, the sorted pairs to create, the
      * price, each time's start, end and places), so a changed end, places
      * or price between the preview and Create refuses the Create (1.86.0:
-     * the end added; $times is start => array(end, places)).
+     * the end added; $times is start => array(end, places)). 2.1.0: the
+     * series' own venue code too ('' for the program's venue leaves the
+     * hash as before, so an older caller's four arguments still match).
      */
-    public static function fingerprint($product_id, array $create, $price, array $times) {
+    public static function fingerprint($product_id, array $create, $price, array $times, $venue = '') {
         $pairs = array();
         foreach ($create as $pair) {
             $pairs[] = self::pair_key($pair[0], $pair[1]);
@@ -1093,7 +1173,11 @@ class TeamOversight_Program_Sessions {
             $places = is_array($row) && isset($row['places']) ? intval($row['places']) : intval($row);
             $per_time[] = array((string) $start, $end, $places);
         }
-        return md5((string) wp_json_encode(array(intval($product_id), $pairs, TeamOversight_Program_Setup::money_cents((string) $price), $per_time)));
+        $data = array(intval($product_id), $pairs, TeamOversight_Program_Setup::money_cents((string) $price), $per_time);
+        if (is_string($venue) && $venue !== '') {
+            $data[] = $venue;
+        }
+        return md5((string) wp_json_encode($data));
     }
 
     public static function series_transient($user_id, $key) {
@@ -1177,7 +1261,16 @@ class TeamOversight_Program_Sessions {
             if ($standard_now === null || $standard_now !== TeamOversight_Program_Setup::money_cents((string) $series['standard'])) {
                 return array('ok' => false, 'message' => 'The standard price changed since your preview. Check the new preview.', 'step' => 'preview');
             }
-            $expected = self::fingerprint($pid, $create, $series['price'], $series['times']);
+            // 2.1.0: likewise the program's default venue: a series that follows it was checked
+            // against the default it had then.
+            list($venue_read, $default_now) = self::fresh_default_venue($key);
+            if (!$venue_read) {
+                return array('ok' => false, 'message' => 'The setup couldn\'t be read, so nothing was added. Try again.', 'step' => 'preview');
+            }
+            if ($default_now !== (isset($series['default_venue']) ? (string) $series['default_venue'] : '')) {
+                return array('ok' => false, 'message' => 'The program\'s venue changed since your preview. Check the new preview.', 'step' => 'preview');
+            }
+            $expected = self::fingerprint($pid, $create, $series['price'], $series['times'], isset($series['venue']) ? (string) $series['venue'] : '');
             if (!is_string($posted_fingerprint) || !hash_equals($expected, $posted_fingerprint)) {
                 return array('ok' => false, 'message' => 'The sessions changed since your preview (someone else may have added some, or the price or a time changed). Check the new preview.', 'step' => 'preview');
             }
@@ -1210,6 +1303,10 @@ class TeamOversight_Program_Sessions {
                     $variation->update_meta_data(self::META_SERIES, $token);
                     if ($own) {
                         $variation->update_meta_data(self::META_OWN_PRICE, '1');
+                    }
+                    // 2.1.0 (spec 2.7.3): only a venue other than the program's is stored; '' follows it.
+                    if (isset($series['venue']) && $series['venue'] !== '' && $series['venue'] !== $default_now) {
+                        $variation->update_meta_data(self::META_VENUE, $series['venue']);
                     }
                     if (intval($variation->save()) <= 0) {
                         break;
@@ -1494,11 +1591,15 @@ class TeamOversight_Program_Sessions {
 
     /**
      * Cancel (design 4.3, D13): private, state cancelled, today's date and
-     * the reason. $reason is unslashed text; it is sanitised here.
+     * the reason. $reason is unslashed text; it is sanitised here. 2.1.0
+     * (spec 2.6.3): the cancel's time too (META_CANCELLED_AT), and once
+     * with_session() has succeeded, outside the locks, the calendar version
+     * goes up and murvc_program_session_cancelled fires with that time.
      */
     public static function cancel_session($key, $variation_id, $reason, $user_id) {
         $reason = sanitize_text_field((string) $reason);
-        return self::with_session($key, $variation_id, $user_id, function ($row) use ($key, $reason) {
+        $stamp = 0;
+        $done = self::with_session($key, $variation_id, $user_id, function ($row) use ($key, $reason, &$stamp) {
             if ($row['state'] === 'cancelled') {
                 return array('ok' => false, 'message' => 'That session is already cancelled.');
             }
@@ -1517,19 +1618,46 @@ class TeamOversight_Program_Sessions {
             if (!$variation) {
                 return array('ok' => false, 'message' => self::NOT_OURS);
             }
+            $stamp = time();
             $variation->set_status('private');
             $variation->update_meta_data(self::META_STATE, 'cancelled');
             $variation->update_meta_data(self::META_CANCELLED_ON, current_time('Y-m-d'));
             $variation->update_meta_data(self::META_CANCEL_REASON, $reason);
+            $variation->update_meta_data(self::META_CANCELLED_AT, (string) $stamp);
             $variation->save();
             $label = self::row_label($row, $key);
             return array('ok' => true, 'message' => 'Cancelled ' . $label . '. Its paid bookings are listed on To refund.', 'log' => 'cancelled ' . $label . ' (reason: ' . $reason . ').');
         });
+        if (!empty($done['ok'])) {
+            self::after_session_change('murvc_program_session_cancelled', $key, $variation_id, $stamp);
+        }
+        return $done;
     }
 
-    /** Undo cancel (B10): state closed, the cancel date and reason deleted, stays private. */
+    /**
+     * 2.1.0: after a cancel or an Undo succeeded (the locks released): the
+     * calendar version up, then the action with the program, the parent
+     * product (wp_get_post_parent_id()), the session and the cancel's time.
+     */
+    private static function after_session_change($action, $key, $variation_id, $stamp) {
+        $vid = intval($variation_id);
+        if (class_exists('TeamOversight_Calendar') && method_exists('TeamOversight_Calendar', 'bump_version')) {
+            TeamOversight_Calendar::bump_version();
+        }
+        do_action($action, (string) $key, intval(wp_get_post_parent_id($vid)), $vid, intval($stamp));
+    }
+
+    /**
+     * Undo cancel (B10): state closed, the cancel date and reason deleted,
+     * stays private. 2.1.0 (spec 2.6.3, 2.6.7): the cancel's time is read
+     * and deleted with them; once with_session() has succeeded, the calendar
+     * version goes up and murvc_program_session_restored fires with that
+     * time, and when TeamOversight_Program_Emails::cancel_sent() says that
+     * cancel's email went, the message asks whoever undid it to tell members.
+     */
     public static function undo_cancel($key, $variation_id, $user_id) {
-        return self::with_session($key, $variation_id, $user_id, function ($row, $parent) use ($key) {
+        $stamp = 0;
+        $done = self::with_session($key, $variation_id, $user_id, function ($row, $parent) use ($key, &$stamp) {
             if ($row['state'] !== 'cancelled') {
                 return array('ok' => false, 'message' => 'That session isn\'t cancelled.');
             }
@@ -1541,14 +1669,24 @@ class TeamOversight_Program_Sessions {
             if (!$variation) {
                 return array('ok' => false, 'message' => self::NOT_OURS);
             }
+            $stamp = intval($row['cancelled_at']);
             $variation->set_status('private');
             $variation->update_meta_data(self::META_STATE, 'closed');
             $variation->delete_meta_data(self::META_CANCELLED_ON);
             $variation->delete_meta_data(self::META_CANCEL_REASON);
+            $variation->delete_meta_data(self::META_CANCELLED_AT);
             $variation->save();
             $label = self::row_label($row, $key);
             return array('ok' => true, 'message' => 'Undid the cancel of ' . $label . '. It is closed: reopen it to sell it again.', 'log' => 'undid the cancel of ' . $label . ' (now closed).');
         });
+        if (!empty($done['ok'])) {
+            self::after_session_change('murvc_program_session_restored', $key, $variation_id, $stamp);
+            if ($stamp > 0 && class_exists('TeamOversight_Program_Emails') && method_exists('TeamOversight_Program_Emails', 'cancel_sent')
+                && TeamOversight_Program_Emails::cancel_sent(intval($variation_id), $stamp)) {
+                $done['message'] .= ' Members were already emailed that it was cancelled. Let them know it\'s back on.';
+            }
+        }
+        return $done;
     }
 
     /**
@@ -1729,6 +1867,355 @@ class TeamOversight_Program_Sessions {
     }
 
     /**
+     * 2.1.0 review: the picked sessions that are open (state '' and
+     * published), and how many picked sessions are closed, cancelled or
+     * not published. An id that isn't a session is kept, so change_price()
+     * refuses it as before. Returns array(open ids, left out).
+     */
+    public static function open_picks(array $variation_ids) {
+        $open = array();
+        $left_out = 0;
+        $children = array();
+        foreach (array_values(array_unique(array_filter(array_map('intval', $variation_ids)))) as $vid) {
+            $parent = intval(wp_get_post_parent_id($vid));
+            if ($parent > 0 && !isset($children[$parent])) {
+                $children[$parent] = self::children($parent);
+            }
+            $row = ($parent > 0 && isset($children[$parent][$vid])) ? $children[$parent][$vid] : null;
+            if ($row !== null && ($row['state'] !== '' || $row['status'] !== 'publish')) {
+                $left_out++;
+                continue;
+            }
+            $open[] = $vid;
+        }
+        return array($open, $left_out);
+    }
+
+    /**
+     * 2.1.0 (spec 2.7.4): Change venue. The picked sessions of the
+     * program's dated current or prepared product get venue $venue as their
+     * own (META_VENUE), or follow the program's venue again ('' deletes the
+     * meta; the program's own default venue given as a code does the same).
+     * Writers: administrators and the program's own supervisors
+     * (writer_target(): can_write_sessions()). $venue must be on the venue
+     * list and not retired. Under take_locks() (LOCK_BUSY when not granted,
+     * released in finally) the rows and the default venue are read again;
+     * a session in the Bin or past refuses the whole change. One
+     * program_sessions line (program, how many, the venue codes old -> new,
+     * first to last date). Afterwards the calendar version goes up, then,
+     * only when $notify and the Venue changed email is on, the action
+     * murvc_program_sessions_venue_changed($key, $variation_ids, $stamp, $before) for
+     * the sessions whose venue really changed and that are not cancelled
+     * (all are today or later). Returns array(ok, message, notified (the
+     * variation ids the action named)).
+     */
+    public static function change_venue($key, array $variation_ids, $venue, $user_id, $notify) {
+        $key = (string) $key;
+        $user_id = intval($user_id);
+        $venue = is_scalar($venue) ? strtoupper(trim((string) $venue)) : '';
+        $out = array('ok' => false, 'message' => '', 'notified' => array());
+        if ($venue !== '') {
+            if (!class_exists('TeamOversight_Venues') || !TeamOversight_Venues::valid_code($venue) || !TeamOversight_Venues::exists($venue)) {
+                $out['message'] = 'Choose a venue from the list.';
+                return $out;
+            }
+            if (!TeamOversight_Venues::is_active($venue)) {
+                $out['message'] = 'That venue is retired. Choose another.';
+                return $out;
+            }
+        }
+        $ids = array_values(array_unique(array_filter(array_map('intval', $variation_ids))));
+        if (empty($ids)) {
+            $out['message'] = 'Tick at least one session.';
+            return $out;
+        }
+        $by_parent = array();
+        foreach ($ids as $vid) {
+            list($parent, $problem) = self::writer_target($key, $vid, $user_id);
+            if ($problem !== '') {
+                $out['message'] = $problem;
+                return $out;
+            }
+            $by_parent[$parent][] = $vid;
+        }
+        $held = self::take_locks(array_keys($by_parent));
+        if ($held === null) {
+            $out['message'] = self::LOCK_BUSY;
+            return $out;
+        }
+        $changed = array();
+        $moved = array();
+        $before = array();
+        $old_codes = array();
+        $default = '';
+        $own = '';
+        try {
+            list($read, $default) = self::fresh_default_venue($key);
+            if (!$read) {
+                $out['message'] = 'The setup couldn\'t be read, so nothing was changed. Try again.';
+                return $out;
+            }
+            // The program's own venue given as a code follows it: only another venue is stored.
+            $own = ($venue !== '' && $venue !== $default) ? $venue : '';
+            $new_effective = $own !== '' ? $own : $default;
+            $rows = array();
+            foreach ($by_parent as $parent => $vids) {
+                $children = self::children($parent);
+                foreach ($vids as $vid) {
+                    if (!isset($children[$vid]) || $children[$vid]['date'] === '') {
+                        $out['message'] = self::NOT_OURS;
+                        return $out;
+                    }
+                    $row = $children[$vid];
+                    if ($row['status'] === 'trash') {
+                        $out['message'] = self::row_label($row, $key) . ' is in the Bin.';
+                        return $out;
+                    }
+                    if (self::is_past($row)) {
+                        $out['message'] = 'Only sessions from today on can change venue: ' . self::row_label($row, $key) . ' has already happened.';
+                        return $out;
+                    }
+                    $rows[] = $row;
+                }
+            }
+            foreach ($rows as $row) {
+                if ($row['venue'] === $own) {
+                    continue;
+                }
+                $variation = self::fresh_variation($row['id']);
+                if (!$variation) {
+                    continue;
+                }
+                if ($own === '') {
+                    $variation->delete_meta_data(self::META_VENUE);
+                } else {
+                    $variation->update_meta_data(self::META_VENUE, $own);
+                }
+                $variation->save();
+                $old_effective = $row['venue'] !== '' ? $row['venue'] : $default;
+                $old_codes[] = $old_effective !== '' ? $old_effective : 'none';
+                $changed[] = $row['date'];
+                if ($old_effective !== $new_effective && $row['state'] !== 'cancelled') {
+                    $moved[] = intval($row['id']);
+                    $before[intval($row['id'])] = $old_effective;
+                }
+            }
+        } finally {
+            self::release_locks($held);
+            if (class_exists('TeamOversight_Program_Booking')) {
+                TeamOversight_Program_Booking::flush_cache();
+            }
+        }
+        if (empty($changed)) {
+            $out['message'] = $own === '' ? 'Nothing was changed: those sessions already follow the program\'s venue.' : 'Nothing was changed: those sessions are already there.';
+            return $out;
+        }
+        $n = count($changed);
+        $old_codes = array_values(array_unique($old_codes));
+        sort($old_codes);
+        self::log(self::program_label($key) . ': venue of ' . $n . ' session' . ($n === 1 ? '' : 's') . ' ' . implode('/', $old_codes) . ' -> '
+            . ($own !== '' ? $own : ($default !== '' ? $default : 'none') . ' (the program\'s venue)')
+            . ' (' . self::date_label(min($changed)) . ($n > 1 ? ' to ' . self::date_label(max($changed)) : '') . ').');
+        if (class_exists('TeamOversight_Calendar') && method_exists('TeamOversight_Calendar', 'bump_version')) {
+            TeamOversight_Calendar::bump_version();
+        }
+        $name = self::venue_name($own !== '' ? $own : $default);
+        if ($own !== '') {
+            $message = ($n === 1 ? '1 session is' : $n . ' sessions are') . ' now at ' . $name . ', ' . ($n === 1 ? 'its' : 'their') . ' own venue.';
+        } else {
+            $message = ($n === 1 ? '1 session follows' : $n . ' sessions follow') . ' the program\'s venue again' . ($name !== '' ? ' (' . $name . ')' : '') . '.';
+        }
+        $setup = TeamOversight_Program_Setup::get($key);
+        if ($notify && !empty($moved) && !empty($setup['mail_venue']['on'])) {
+            sort($moved);
+            $out['notified'] = $moved;
+            do_action('murvc_program_sessions_venue_changed', $key, $moved, time(), $before);
+            $message .= ' Their booked members are emailed about it in 10 minutes.';
+        }
+        $out['ok'] = true;
+        $out['message'] = $message;
+        return $out;
+    }
+
+    /**
+     * 2.1.0: the sessions from today on of the program's dated current and
+     * prepared products that follow its default venue (no venue of their
+     * own), not in the Bin and not cancelled; each row as children() gives
+     * it plus product_id. Reads only.
+     */
+    public static function following_venue_sessions($key) {
+        $out = array();
+        $pids = array();
+        foreach (array(self::target_product($key, 'current'), self::target_product($key, 'prepared')) as $pid) {
+            if ($pid > 0 && !in_array($pid, $pids, true)) {
+                $pids[] = $pid;
+            }
+        }
+        foreach ($pids as $pid) {
+            foreach (self::children($pid) as $row) {
+                if ($row['date'] === '' || $row['status'] === 'trash' || self::is_past($row) || $row['state'] === 'cancelled' || $row['venue'] !== '') {
+                    continue;
+                }
+                $row['product_id'] = $pid;
+                $out[] = $row;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * 2.1.0: of these session rows (each with product_id), the variation
+     * ids with at least one paid place after refunds (line_counts()), in id
+     * order. One line_counts() per product.
+     */
+    public static function booked_variation_ids(array $rows) {
+        $by_product = array();
+        foreach ($rows as $row) {
+            if (is_array($row) && isset($row['product_id'], $row['id'])) {
+                $by_product[intval($row['product_id'])][] = intval($row['id']);
+            }
+        }
+        $out = array();
+        foreach ($by_product as $pid => $vids) {
+            $counts = self::line_counts($pid);
+            foreach ($vids as $vid) {
+                if (isset($counts[$vid]) && intval($counts[$vid]['booked']) > 0) {
+                    $out[] = $vid;
+                }
+            }
+        }
+        sort($out);
+        return array_values(array_unique($out));
+    }
+
+    /**
+     * 2.1.0 review: how many distinct accounts hold a paid place (not fully
+     * refunded) on these session rows (each with product_id), through
+     * TeamOversight_Programs::get_line_attendees(), one read per product.
+     */
+    public static function booked_member_count(array $rows) {
+        $by_product = array();
+        foreach ($rows as $row) {
+            if (is_array($row) && isset($row['product_id'], $row['id'])) {
+                $by_product[intval($row['product_id'])][] = intval($row['id']);
+            }
+        }
+        $accounts = array();
+        foreach ($by_product as $pid => $vids) {
+            foreach (TeamOversight_Programs::get_line_attendees($pid, $vids, false) as $card) {
+                if (intval($card['user_id']) > 0 && (!isset($card['qty']) || intval($card['qty']) > 0)) {
+                    $accounts[intval($card['user_id'])] = true;
+                }
+            }
+        }
+        return count($accounts);
+    }
+
+    /** 2.1.0: the Change venue pick, kept for its confirm screen (30 minutes). */
+    public static function venue_pick_transient($user_id, $key) {
+        return 'murvc_venue_pick_' . intval($user_id) . '_' . $key;
+    }
+
+    /**
+     * 2.1.0: the Change venue box's post: checks the poster may write each
+     * picked session and the venue ('' for the program's venue, else one on
+     * the list and not retired), then keeps the pick for the confirm
+     * screen. Writes nothing to products. Returns array(ok, message).
+     */
+    public static function pick_venue($key, array $variation_ids, $venue, $user_id) {
+        $key = (string) $key;
+        $venue = is_scalar($venue) ? strtoupper(trim((string) $venue)) : '';
+        $ids = array_values(array_unique(array_filter(array_map('intval', $variation_ids))));
+        if (empty($ids)) {
+            return array('ok' => false, 'message' => 'Tick at least one session.');
+        }
+        foreach ($ids as $vid) {
+            list($parent, $problem) = self::writer_target($key, $vid, $user_id);
+            if ($problem !== '') {
+                return array('ok' => false, 'message' => $problem);
+            }
+        }
+        if ($venue !== '') {
+            if (!class_exists('TeamOversight_Venues') || !TeamOversight_Venues::valid_code($venue) || !TeamOversight_Venues::exists($venue)) {
+                return array('ok' => false, 'message' => 'Choose a venue from the list.');
+            }
+            if (!TeamOversight_Venues::is_active($venue)) {
+                return array('ok' => false, 'message' => 'That venue is retired. Choose another.');
+            }
+        }
+        set_transient(self::venue_pick_transient($user_id, $key), array('ids' => $ids, 'venue' => $venue), self::SERIES_TTL);
+        return array('ok' => true, 'message' => '');
+    }
+
+    /**
+     * 2.1.0: what the Change venue confirm screen tells: for the picked
+     * sessions (read fresh, not in the Bin, not past), how many change
+     * (their stored venue differs), and how many distinct accounts are
+     * booked on those that really move and aren't cancelled
+     * (TeamOversight_Programs::get_line_attendees(), paid, not fully
+     * refunded). array(ok, message, rows (the picked rows), change,
+     * members, first, last, own (the code stored, '' to follow), venue
+     * (where they end up, '' for none)).
+     */
+    public static function venue_change_facts($key, array $variation_ids, $venue) {
+        $out = array('ok' => false, 'message' => '', 'rows' => array(), 'change' => 0, 'members' => 0, 'first' => '', 'last' => '', 'own' => '', 'venue' => '');
+        $venue = is_scalar($venue) ? strtoupper(trim((string) $venue)) : '';
+        list($read, $default) = self::fresh_default_venue($key);
+        if (!$read) {
+            $out['message'] = 'The setup couldn\'t be read. Try again.';
+            return $out;
+        }
+        $own = ($venue !== '' && $venue !== $default) ? $venue : '';
+        $out['own'] = $own;
+        $out['venue'] = $own !== '' ? $own : $default;
+        $moving = array();
+        $dates = array();
+        foreach (array(self::target_product($key, 'current'), self::target_product($key, 'prepared')) as $pid) {
+            if ($pid <= 0) {
+                continue;
+            }
+            $children = self::children($pid);
+            foreach ($variation_ids as $vid) {
+                $vid = intval($vid);
+                if (!isset($children[$vid]) || $children[$vid]['date'] === '' || $children[$vid]['status'] === 'trash' || self::is_past($children[$vid])) {
+                    continue;
+                }
+                $row = $children[$vid];
+                $out['rows'][] = $row;
+                if ($row['venue'] === $own) {
+                    continue;
+                }
+                $out['change']++;
+                $dates[] = $row['date'];
+                $old = $row['venue'] !== '' ? $row['venue'] : $default;
+                if ($old !== $out['venue'] && $row['state'] !== 'cancelled') {
+                    $moving[$pid][] = $vid;
+                }
+            }
+        }
+        if (empty($out['rows'])) {
+            $out['message'] = 'None of those sessions can change venue now. Tick sessions from today on.';
+            return $out;
+        }
+        $accounts = array();
+        foreach ($moving as $pid => $vids) {
+            foreach (TeamOversight_Programs::get_line_attendees($pid, $vids, false) as $card) {
+                $uid = is_array($card) && isset($card['user_id']) ? intval($card['user_id']) : 0;
+                if ($uid > 0) {
+                    $accounts[$uid] = true;
+                }
+            }
+        }
+        $out['members'] = count($accounts);
+        if (!empty($dates)) {
+            $out['first'] = min($dates);
+            $out['last'] = max($dates);
+        }
+        $out['ok'] = true;
+        return $out;
+    }
+
+    /**
      * 1.99.5: the program's standard price (prices[0]) as stored now, read
      * straight from the database (TeamOversight_Program_Setup::flush_cache()
      * then read_option_fresh(), never a cached copy), so a writer inside the
@@ -1751,6 +2238,25 @@ class TeamOversight_Program_Sessions {
             return array(true, null);
         }
         return array(true, TeamOversight_Program_Setup::money_cents((string) reset($clean['prices'])));
+    }
+
+    /**
+     * 2.1.0: the program's default venue as stored now, read straight from
+     * the database like fresh_standard_cents(). array(read, code): read is
+     * false when the row couldn't be read; code is '' for no default venue.
+     */
+    private static function fresh_default_venue($key) {
+        TeamOversight_Program_Setup::flush_cache();
+        $all = TeamOversight_Program_Setup::read_option_fresh(TeamOversight_Program_Setup::OPTION);
+        if ($all === null) {
+            return array(false, '');
+        }
+        $key = (string) $key;
+        if (!isset($all[$key]) || !is_array($all[$key]) || !isset($all[$key]['venue'])) {
+            return array(true, '');
+        }
+        list($clean) = TeamOversight_Program_Setup::validate($key, array('venue' => $all[$key]['venue']), false);
+        return array(true, isset($clean['venue']) ? (string) $clean['venue'] : '');
     }
 
     /**
@@ -1979,7 +2485,30 @@ class TeamOversight_Program_Sessions {
                 case 'price':
                     $ids = (isset($post['v']) && is_array($post['v'])) ? array_map('absint', array_filter($post['v'], 'is_scalar')) : array();
                     $price = isset($post['price']) && is_scalar($post['price']) ? wp_unslash((string) $post['price']) : '';
-                    $done = self::change_price($key, $ids, $price, $user_id);
+                    // 2.1.0 review: the ticks also feed Change venue, so every row from today on has
+                    // one. A closed or cancelled session ticked for a venue move is left out of a price
+                    // change here, and the message says so; change_price() itself still refuses one.
+                    list($open_ids, $left_out) = self::open_picks($ids);
+                    $done = self::change_price($key, empty($open_ids) ? $ids : $open_ids, $price, $user_id);
+                    if (!empty($done['ok']) && $left_out > 0 && !empty($open_ids)) {
+                        $done['message'] .= ' ' . ($left_out === 1 ? '1 ticked session isn\'t open, so its price wasn\'t changed.' : $left_out . ' ticked sessions aren\'t open, so their prices weren\'t changed.');
+                    }
+                    break;
+                case 'venue':
+                    // 2.1.0: the box's post keeps the pick and goes to the confirm screen (step venue);
+                    // the confirm screen's post (confirmed) makes the change.
+                    $ids = (isset($post['v']) && is_array($post['v'])) ? array_values(array_filter(array_map('absint', array_filter($post['v'], 'is_scalar')))) : array();
+                    $venue = isset($post['venue']) && is_scalar($post['venue']) ? strtoupper(sanitize_text_field(wp_unslash((string) $post['venue']))) : '';
+                    if (isset($post['confirmed']) && is_scalar($post['confirmed']) && (string) $post['confirmed'] === '1') {
+                        $notify = isset($post['notify']) && is_scalar($post['notify']) && (string) $post['notify'] === '1';
+                        $done = self::change_venue($key, $ids, $venue, $user_id, $notify);
+                        if (!empty($done['ok'])) {
+                            delete_transient(self::venue_pick_transient($user_id, $key));
+                        }
+                    } else {
+                        $done = self::pick_venue($key, $ids, $venue, $user_id);
+                        $result['step'] = $done['ok'] ? 'venue' : '';
+                    }
                     break;
                 default:
                     $done = array('ok' => false, 'message' => '');
@@ -2419,6 +2948,8 @@ class TeamOversight_Program_Sessions {
         } elseif ($writer && in_array($confirm, array('close', 'cancel'), true)) {
             $vid = isset($_GET['v']) && is_scalar($_GET['v']) ? absint($_GET['v']) : 0;
             $out .= self::render_confirm($key, $context, $list_url, $confirm, $vid);
+        } elseif ($writer && $step === 'venue') {
+            $out .= self::render_venue_confirm($key, $context, $list_url);
         } else {
             $out .= self::render_list($key, $context, $list_url, $writer);
         }
@@ -2446,26 +2977,42 @@ class TeamOversight_Program_Sessions {
         $show_past = !empty($_GET['show_past']);
         $admin = $context === 'admin' && current_user_can('manage_options');
         $any_price_box = false;
+        $any_pick = false;
         foreach ($parts as $part) {
             list($pid, $heading, $note) = $part;
             $html = self::render_part($key, $context, $base_url, $writer, $pid, $heading, $note, $show_past, $admin);
             $out .= $html[0];
             $any_price_box = $any_price_box || $html[1];
+            $any_pick = $any_pick || $html[2];
         }
-        if ($admin && $any_price_box) {
-            $setup = TeamOversight_Program_Setup::get($key);
-            $standard = !empty($setup['prices']) ? (string) $setup['prices'][0] : '';
-            $out .= self::form_open($key, $context, $base_url, 'price', ' id="murvc-price-form" class="murvc-st-box"')
-                . '<p><strong>Change price</strong> (committee only): tick open sessions from today on above, then type their new price, including GST. Paid bookings keep what they paid. Any price but the standard price is the session\'s own, and a change to the standard price leaves it alone.</p>'
-                . '<p><label>New price $<input type="text" inputmode="decimal" name="price" size="8" value="' . esc_attr($standard) . '"></label> <button type="submit" class="button">Change price of the ticked sessions</button>'
-                . ($standard !== '' ? ' <span class="murvc-st-note">' . esc_html('The standard price is ' . self::money($standard) . ': type it to make the ticked sessions follow it again.') . '</span>' : '') . '</p></form>';
+        // 2.1.0: one form holds the ticks (form="murvc-pick-form") for Change price (the committee,
+        // in the admin page) and Change venue (every writer); each box's button names its action.
+        $price_box = $admin && $any_price_box;
+        $venue_box = $writer && $any_pick;
+        if ($price_box || $venue_box) {
+            $out .= self::pick_form_open($key, $context, $base_url);
+            if ($price_box) {
+                $setup = TeamOversight_Program_Setup::get($key);
+                $standard = !empty($setup['prices']) ? (string) $setup['prices'][0] : '';
+                $out .= '<div class="murvc-st-box" id="murvc-price-box">'
+                    . '<p><strong>Change price</strong> (committee only): tick open sessions from today on above, then type their new price, including GST. Paid bookings keep what they paid. Any price but the standard price is the session\'s own, and a change to the standard price leaves it alone.</p>'
+                    . '<p><label>New price $<input type="text" inputmode="decimal" name="price" size="8" value="' . esc_attr($standard) . '"></label> <button type="submit" class="button" name="' . esc_attr(self::ACTION_FIELD) . '" value="price">Change price of the ticked sessions</button>'
+                    . ($standard !== '' ? ' <span class="murvc-st-note">' . esc_html('The standard price is ' . self::money($standard) . ': type it to make the ticked sessions follow it again.') . '</span>' : '') . '</p></div>';
+            }
+            if ($venue_box) {
+                $out .= self::venue_box($key);
+            }
+            $out .= '</form>';
         }
         $hold = intval(get_option('woocommerce_hold_stock_minutes', 60));
         $out .= '<p class="murvc-st-note">Places held by checkouts in progress come back within ' . ($hold > 0 ? $hold : 60) . ' minutes if not paid. A new unpaid order can take a few minutes to show here.</p>';
         return $out;
     }
 
-    /** One product's sessions: array(html, has open future rows the price box can tick). */
+    /**
+     * One product's sessions: array(html, has open future rows the price
+     * box can tick, has rows from today on the venue box can tick (2.1.0)).
+     */
     private static function render_part($key, $context, $base_url, $writer, $pid, $heading, $note, $show_past, $admin) {
         $children = self::children($pid);
         $sessions = array();
@@ -2489,14 +3036,17 @@ class TeamOversight_Program_Sessions {
         if ($note !== '') {
             $out .= '<p class="murvc-st-note">' . esc_html($note) . '</p>';
         }
-        $out .= '<p>' . ($standard !== '' ? 'Standard price: <strong>' . esc_html(self::money($standard)) . '</strong>. ' : '');
+        // 2.1.0 (spec 2.7.5): then the program's venue, which sessions follow unless they have their own.
+        $default_venue = self::default_venue($key);
+        $out .= '<p>' . ($standard !== '' ? 'Standard price: <strong>' . esc_html(self::money($standard)) . '</strong>. ' : '')
+            . 'Venue: ' . ($default_venue !== '' ? '<strong>' . esc_html(self::venue_name($default_venue)) . '</strong>. ' : 'not set. ');
         if ($writer) {
             $add = add_query_arg(array('step' => 'form', 'season' => ($pid === self::target_product($key, 'prepared') ? 'prepared' : 'current')), $base_url);
             $out .= '<a class="button" href="' . esc_url($add) . '">Add sessions</a>';
         }
         $out .= '</p>';
         if (empty($sessions)) {
-            return array($out . '<p>No sessions yet.</p>', false);
+            return array($out . '<p>No sessions yet.</p>', false, false);
         }
 
         $upcoming = array();
@@ -2509,7 +3059,9 @@ class TeamOversight_Program_Sessions {
             }
         }
         $any_price_row = false;
-        $columns = '<tr>' . ($admin ? '<th><span class="screen-reader-text">Pick</span></th>' : '') . '<th>Date</th><th>Time</th><th>Price</th><th>Places</th><th>Booked</th><th>Awaiting payment</th><th>Left</th><th>State</th>' . ($writer ? '<th></th>' : '') . '</tr>';
+        $any_pick_row = false;
+        // 2.1.0: every writer ticks (Change venue); the Venue column after Time.
+        $columns = '<tr>' . ($writer ? '<th><span class="screen-reader-text">Pick</span></th>' : '') . '<th>Date</th><th>Time</th><th>Venue</th><th>Price</th><th>Places</th><th>Booked</th><th>Awaiting payment</th><th>Left</th><th>State</th>' . ($writer ? '<th></th>' : '') . '</tr>';
         $groups = array();
         foreach ($upcoming as $row) {
             $groups[substr($row['date'], 0, 7)][] = $row;
@@ -2525,9 +3077,10 @@ class TeamOversight_Program_Sessions {
             $out .= '<h4>' . esc_html(gmdate('F Y', gmmktime(0, 0, 0, intval(substr($ym, 5, 2)), 1, intval(substr($ym, 0, 4))))) . ($is_past_group ? ' (past)' : '') . '</h4>';
             $out .= '<table class="murvc-st"><thead>' . $columns . '</thead><tbody>';
             foreach ($rows as $row) {
-                list($row_html, $pickable) = self::render_row($key, $context, $base_url, $writer, $admin, $row, $counts, $selling);
+                list($row_html, $pickable, $future) = self::render_row($key, $context, $base_url, $writer, $admin, $row, $counts, $selling);
                 $out .= $row_html;
                 $any_price_row = $any_price_row || $pickable;
+                $any_pick_row = $any_pick_row || $future;
             }
             $out .= '</tbody></table>';
         }
@@ -2537,10 +3090,16 @@ class TeamOversight_Program_Sessions {
         if (!$show_past && !empty($past)) {
             $out .= '<p><a href="' . esc_url(add_query_arg('show_past', '1', $base_url)) . '">Show past sessions (' . count($past) . ')</a></p>';
         }
-        return array($out, $any_price_row);
+        return array($out, $any_price_row, $any_pick_row);
     }
 
-    /** One row of the list: array(html, pickable for the price box). 1.99.5: the Price column (the price, "own price" under a flagged one). */
+    /**
+     * One row of the list: array(html, pickable for the price box, from
+     * today on (2.1.0: pickable for the venue box)). 1.99.5: the Price
+     * column (the price, "own price" under a flagged one). 2.1.0: the Venue
+     * column (session_venue()'s name, "own venue" under a session with its
+     * own); every writer gets the tick on a row from today on.
+     */
     private static function render_row($key, $context, $base_url, $writer, $admin, array $row, array $counts, $selling) {
         $past = self::is_past($row);
         $booked = isset($counts[$row['id']]) ? intval($counts[$row['id']]['booked']) : 0;
@@ -2584,12 +3143,18 @@ class TeamOversight_Program_Sessions {
                 $price .= '<br><span class="murvc-st-note">' . esc_html('on sale at ' . self::money((string) $variation->get_sale_price('edit'))) . '</span>';
             }
         }
+        $venue_code = self::session_venue($row, $key);
+        $venue = $venue_code !== '' ? esc_html(self::venue_name($venue_code)) : '—';
+        if ($row['venue'] !== '') {
+            $venue .= '<br><span class="murvc-st-note">own venue</span>';
+        }
         $html = '<tr>';
-        if ($admin) {
-            $html .= '<td>' . ($open ? '<input type="checkbox" name="v[]" value="' . intval($row['id']) . '" form="murvc-price-form" aria-label="' . esc_attr('Pick ' . self::row_label($row)) . '">' : '') . '</td>';
+        if ($writer) {
+            $html .= '<td>' . (!$past ? '<input type="checkbox" name="v[]" value="' . intval($row['id']) . '" form="murvc-pick-form" aria-label="' . esc_attr('Pick ' . self::row_label($row)) . '">' : '') . '</td>';
         }
         $html .= '<td>' . esc_html(self::date_label($row['date'])) . '</td>'
             . '<td>' . esc_html($time) . '</td>'
+            . '<td>' . $venue . '</td>'
             . '<td>' . $price . '</td>'
             . '<td>' . intval($row['capacity']) . '</td>'
             . '<td>' . $booked . '</td>'
@@ -2599,7 +3164,38 @@ class TeamOversight_Program_Sessions {
         if ($writer) {
             $html .= '<td class="murvc-st-actions">' . self::row_actions($key, $context, $base_url, $row) . '</td>';
         }
-        return array($html . '</tr>', $open);
+        return array($html . '</tr>', $open, !$past);
+    }
+
+    /** 2.1.0: the pick form's opening tags: form_open() less the action field, which each box's button carries. */
+    private static function pick_form_open($key, $context, $base_url) {
+        $target = $context === 'admin' ? admin_url('admin-post.php') : $base_url;
+        $out = '<form method="post" action="' . esc_url($target) . '" id="murvc-pick-form">';
+        if ($context === 'admin') {
+            $out .= '<input type="hidden" name="action" value="murvc_program_sessions">';
+        }
+        return $out . '<input type="hidden" name="program" value="' . esc_attr($key) . '">' . self::nonce_field($key);
+    }
+
+    /**
+     * 2.1.0 (spec 2.7.4): the Change venue box, inside the pick form: the
+     * program's venue (follow again) or a venue from the list (retired ones
+     * left out, and the program's own, which is the first choice).
+     */
+    private static function venue_box($key) {
+        $default = self::default_venue($key);
+        $select = '<select name="venue" id="murvc-st-venue"><option value="">' . esc_html('The program\'s venue' . ($default !== '' ? ' (' . self::venue_name($default) . ')' : '')) . '</option>';
+        if (class_exists('TeamOversight_Venues')) {
+            foreach (TeamOversight_Venues::active() as $code => $venue) {
+                if ((string) $code !== $default) {
+                    $select .= '<option value="' . esc_attr($code) . '">' . esc_html($venue['name']) . '</option>';
+                }
+            }
+        }
+        $select .= '</select>';
+        return '<div class="murvc-st-box" id="murvc-venue-box">'
+            . '<p><strong>Change venue</strong>: tick sessions from today on above, then choose where they are. The program\'s venue makes them follow it again. You confirm on the next screen.</p>'
+            . '<p><label for="murvc-st-venue">Venue</label> ' . $select . ' <button type="submit" class="button" name="' . esc_attr(self::ACTION_FIELD) . '" value="venue">Change venue of the ticked sessions</button></p></div>';
     }
 
     /** A row's actions (design 4.3's rules): small POST forms, Close and Cancel through a confirm screen. */
@@ -2668,9 +3264,68 @@ class TeamOversight_Program_Sessions {
                 . '<p class="murvc-st-field"><label class="murvc-st-label" for="murvc-st-reason">Reason</label>'
                 . '<input type="text" id="murvc-st-reason" name="reason" required minlength="' . self::REASON_MIN . '" maxlength="' . self::REASON_MAX . '" size="50"> '
                 . '<span class="murvc-st-note">' . self::REASON_MIN . ' to ' . self::REASON_MAX . ' characters. No names, please.</span></p>'
+                // 2.1.0 (spec 2.6.8): while the Session cancelled email is on.
+                . (self::mail_on($key, 'mail_cancelled') ? '<p>Everyone booked is emailed 10 minutes after you cancel, with this reason. Undo before then and no email goes.</p>' : '')
                 . '<p><button type="submit" class="button">Cancel the session</button> ' . $back . '</p></form>';
         }
         return $out . '</div>';
+    }
+
+    /** 2.1.0: whether one of the program's emails (a setup mail_* field) is switched on. */
+    private static function mail_on($key, $field) {
+        if (!class_exists('TeamOversight_Program_Setup')) {
+            return false;
+        }
+        $setup = TeamOversight_Program_Setup::get((string) $key);
+        return isset($setup[$field]) && is_array($setup[$field]) && !empty($setup[$field]['on']);
+    }
+
+    /**
+     * 2.1.0 (spec 2.7.4): the Change venue confirm screen, from the pick
+     * the box kept: how many sessions change, how many members are booked on
+     * those that move, and while the Venue changed email is on the tick
+     * "Email the N booked members", ticked.
+     */
+    private static function render_venue_confirm($key, $context, $base_url) {
+        $back = '<a class="button coach-btn-secondary" href="' . esc_url($base_url) . '">Back</a>';
+        $pick = get_transient(self::venue_pick_transient(get_current_user_id(), $key));
+        if (!is_array($pick) || empty($pick['ids']) || !is_array($pick['ids'])) {
+            return '<div class="murvc-st-box"><p>Your pick has expired. Tick the sessions again.</p><p>' . $back . '</p></div>';
+        }
+        $venue = isset($pick['venue']) ? (string) $pick['venue'] : '';
+        $facts = self::venue_change_facts($key, $pick['ids'], $venue);
+        if (!$facts['ok']) {
+            return '<div class="murvc-st-box"><p>' . esc_html($facts['message']) . '</p><p>' . $back . '</p></div>';
+        }
+        $out = '<div class="murvc-st-box">';
+        if ($facts['change'] === 0) {
+            return $out . '<p>' . esc_html($facts['own'] === '' ? 'Those sessions already follow the program\'s venue. Nothing to change.' : 'Those sessions are already there. Nothing to change.') . '</p><p>' . $back . '</p></div>';
+        }
+        $n = $facts['change'];
+        $name = $facts['venue'] !== '' ? self::venue_name($facts['venue']) : '';
+        $where = $facts['own'] !== ''
+            ? ($n === 1 ? 'It will be at ' : 'They will be at ') . $name . '.'
+            : ($n === 1 ? 'It will follow the program\'s venue' : 'They will follow the program\'s venue') . ($name !== '' ? ' (' . $name . ').' : ', which isn\'t set.');
+        $dates = $facts['first'] === $facts['last'] ? self::date_label($facts['first']) : self::date_label($facts['first']) . ' to ' . self::date_label($facts['last']);
+        $m = $facts['members'];
+        $out .= '<p><strong>' . esc_html('Change the venue of ' . ($n === 1 ? '1 session' : $n . ' sessions') . '?') . '</strong></p>'
+            . '<p>' . esc_html($dates . '. ' . $where) . '</p>'
+            . '<p>' . esc_html($m === 0 ? 'Nobody is booked on the sessions that move.' : ($m === 1 ? '1 member is booked on the sessions that move.' : $m . ' members are booked on the sessions that move.')) . '</p>'
+            . self::form_open($key, $context, $base_url, 'venue')
+            . '<input type="hidden" name="confirmed" value="1">'
+            . '<input type="hidden" name="venue" value="' . esc_attr($venue) . '">';
+        foreach ($pick['ids'] as $vid) {
+            $out .= '<input type="hidden" name="v[]" value="' . intval($vid) . '">';
+        }
+        if (self::mail_on($key, 'mail_venue')) {
+            if ($m > 0) {
+                $out .= '<p><input type="hidden" name="notify" value="0"><label><input type="checkbox" name="notify" value="1" checked> '
+                    . esc_html('Email the ' . ($m === 1 ? 'booked member' : $m . ' booked members')) . '</label></p>';
+            }
+        } elseif ($m > 0) {
+            $out .= '<p class="murvc-st-note">They aren\'t emailed: the Venue changed email is off.</p>';
+        }
+        return $out . '<p><button type="submit" class="button">Change the venue</button> ' . $back . '</p></form></div>';
     }
 
     /**
@@ -2698,6 +3353,7 @@ class TeamOversight_Program_Sessions {
             'last' => '',
             'skips' => '',
             'price' => $standard,
+            'venue' => '',
         );
         if (isset($_GET['season']) && in_array($_GET['season'], array('current', 'prepared'), true)) {
             $values['season'] = (string) $_GET['season'];
@@ -2733,7 +3389,7 @@ class TeamOversight_Program_Sessions {
             }
         }
         if ($prefill !== null) {
-            foreach (array('season', 'day', 'first', 'last', 'skips', 'price') as $field) {
+            foreach (array('season', 'day', 'first', 'last', 'skips', 'price', 'venue') as $field) {
                 if (isset($prefill[$field]) && is_string($prefill[$field]) && $prefill[$field] !== '') {
                     $values[$field] = $prefill[$field];
                 }
@@ -2794,6 +3450,19 @@ class TeamOversight_Program_Sessions {
         } else {
             $out .= '<div class="murvc-st-field"><span class="murvc-st-label">Price</span>' . esc_html(self::money($standard) . ' (the standard price; only the committee can change it)') . '</div>';
         }
+        // 2.1.0 (spec 2.7.3): the venue. The program's venue (the sessions follow it) or one from the
+        // list; retired venues are left out, and so is the program's own, which is the first choice.
+        $default_venue = self::default_venue($key);
+        $out .= '<div class="murvc-st-field"><label class="murvc-st-label" for="murvc-st-series-venue">Venue</label>'
+            . '<select id="murvc-st-series-venue" name="venue"><option value="">' . esc_html('The program\'s venue' . ($default_venue !== '' ? ' (' . self::venue_name($default_venue) . ')' : '')) . '</option>';
+        if (class_exists('TeamOversight_Venues')) {
+            foreach (TeamOversight_Venues::active() as $code => $venue) {
+                if ((string) $code !== $default_venue) {
+                    $out .= '<option value="' . esc_attr($code) . '"' . selected(strtoupper((string) $values['venue']), (string) $code, false) . '>' . esc_html($venue['name']) . '</option>';
+                }
+            }
+        }
+        $out .= '</select> <span class="murvc-st-note">Sessions at the program\'s venue move with it when the committee changes it. Another venue is these sessions\' own.</span></div>';
         $out .= '<p><button type="submit" class="button">Preview</button> <a class="button coach-btn-secondary" href="' . esc_url($base_url) . '">Back to the sessions</a></p></form>';
         $out .= '<script>(function () {
             var add = document.getElementById("murvc-st-skip-add");
@@ -2830,7 +3499,7 @@ class TeamOversight_Program_Sessions {
             return $out . '</ul></div><p><a class="button coach-btn-secondary" href="' . esc_url($form_url) . '">Change the series</a></p>';
         }
         $outcome = self::series_outcome($series);
-        $fingerprint = self::fingerprint($series['product_id'], $outcome['create'], $series['price'], $series['times']);
+        $fingerprint = self::fingerprint($series['product_id'], $outcome['create'], $series['price'], $series['times'], isset($series['venue']) ? (string) $series['venue'] : '');
         list($labels, $place_words) = self::series_words($series);
         $days_in = count($outcome['dates']) + count($outcome['skipped']);
         $all = array_merge($outcome['dates'], $outcome['skipped']);
@@ -2845,6 +3514,12 @@ class TeamOversight_Program_Sessions {
 
         $out = '<div class="murvc-st-box" id="murvc-series-preview" data-fingerprint="' . esc_attr($fingerprint) . '">';
         $out .= '<p><strong>' . esc_html($headline) . '</strong></p>';
+        // 2.1.0 (spec 2.7.3): where they are.
+        $series_venue = isset($series['venue']) ? (string) $series['venue'] : '';
+        $series_default = isset($series['default_venue']) ? (string) $series['default_venue'] : '';
+        $out .= '<p class="murvc-st-series-venue">' . esc_html($series_venue !== ''
+            ? 'Venue: ' . self::venue_name($series_venue) . ' (these sessions\' own).'
+            : 'Venue: the program\'s venue' . ($series_default !== '' ? ' (' . self::venue_name($series_default) . ').' : ', which isn\'t set yet.')) . '</p>';
         $skipped_short = array();
         foreach ($outcome['skipped'] as $date) {
             $skipped_short[] = self::short_date($date);

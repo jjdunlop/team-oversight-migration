@@ -83,6 +83,12 @@ class TeamOversight_Log {
                 // Club Programs (1.85.0): session changes and refused deletions.
                 'program_sessions' => 'Club Programs sessions',
                 'program_guard' => 'Club Programs deletion refused',
+                // 2.1.0: the Club Programs booking emails (counts per tick, a failed send by row id; never an
+                // address or a name).
+                'program_emails' => 'Club Programs emails',
+                // 2.1.0: the club calendar (settings and venues saved, a link made or made new, a source
+                // failure or an unknown venue code, at most once an hour).
+                'calendar' => 'Club calendar',
                 // Club documents (1.90.0): every change to a document, its versions, the groups and the
                 // settings; and problems (the storage check failing, an address opened with its file missing).
                 'club_document' => 'Club document',

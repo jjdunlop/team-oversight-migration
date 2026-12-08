@@ -3013,6 +3013,10 @@ class TeamOversight_Programs {
                     $tabs['refund'] = 'To refund';
                 }
             }
+            // 2.1.0 (spec 2.4.1): the Emails tab, on the same test as To refund.
+            if (isset($tabs['refund']) && class_exists('TeamOversight_Program_Emails') && method_exists('TeamOversight_Program_Emails', 'render_tab')) {
+                $tabs['emails'] = 'Emails';
+            }
         }
         $tab = isset($_GET['tab']) && is_scalar($_GET['tab']) ? sanitize_key($_GET['tab']) : '';
         if (!isset($tabs[$tab])) {
@@ -3039,6 +3043,13 @@ class TeamOversight_Programs {
                     <?php echo TeamOversight_Program_Setup::render_tab($program_key, add_query_arg('tab', 'setup', $tab_base)); ?>
                 <?php elseif ($tab === 'refund'): ?>
                     <?php echo TeamOversight_Program_Sessions::render_refund_tab($program_key); ?>
+                <?php elseif ($tab === 'emails'): ?>
+                    <?php
+                    // 2.1.0: whatever the tab prints and whatever it returns, in that order.
+                    ob_start();
+                    $emails_tab = TeamOversight_Program_Emails::render_tab($program_key);
+                    echo ob_get_clean() . (is_string($emails_tab) ? $emails_tab : '');
+                    ?>
                 <?php else: ?>
                 <p class="description">Who has paid for each session, read live from orders. Supervisors can see this on the front end via the <code>[session_attendance]</code> shortcode — grant access in <a href="<?php echo admin_url('admin.php?page=club-programs-settings'); ?>">Settings</a>.</p>
                 <?php
@@ -3269,8 +3280,9 @@ class TeamOversight_Programs {
                 return;
             }
         }
+        $names_changed = false;
         try {
-            $this->save_settings_locked($has_setup);
+            $names_changed = $this->save_settings_locked($has_setup) === true;
         } finally {
             if ($lock !== '' && $got !== null) {
                 $wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
@@ -3280,9 +3292,17 @@ class TeamOversight_Programs {
                 TeamOversight_Program_Sessions::flush_cache();
             }
         }
+        // 2.1.0: a program's name is its calendar events' title, so a rename raises the calendar version.
+        if ($names_changed && class_exists('TeamOversight_Calendar') && method_exists('TeamOversight_Calendar', 'bump_version')) {
+            TeamOversight_Calendar::bump_version();
+        }
     }
 
-    /** save_settings()' steps, inside the setup lock (1.85.0). */
+    /**
+     * save_settings()' steps, inside the setup lock (1.85.0). 2.1.0: returns
+     * true when the save changed a program's name (or added or removed a
+     * program), else false or nothing.
+     */
     private function save_settings_locked($has_setup) {
         $submitted_supervisors = (isset($_POST['supervisors']) && is_array($_POST['supervisors'])) ? $_POST['supervisors'] : array();
         $unknown = array();
@@ -3427,5 +3447,15 @@ class TeamOversight_Programs {
         echo '<div class="notice notice-success"><p>Saved: ' . count($programs) . ' program(s), ' . intval($supervisor_total) . ' supervisor assignment(s).'
             . (!empty($unknown) ? ' <strong>No account found for:</strong> ' . esc_html(implode(', ', array_unique($unknown))) : '')
             . '</p></div>';
+
+        $names = function ($list) {
+            $out = array();
+            foreach ((array) $list as $list_key => $list_program) {
+                $out[(string) $list_key] = (is_array($list_program) && isset($list_program['name']) && is_scalar($list_program['name'])) ? (string) $list_program['name'] : '';
+            }
+            ksort($out);
+            return $out;
+        };
+        return $names($existing) !== $names($programs);
     }
 }
