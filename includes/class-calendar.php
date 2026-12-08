@@ -105,12 +105,36 @@ class TeamOversight_Calendar {
 
     const NOT_FOUND_WORDS = 'Not found.';
     const UNAVAILABLE_WORDS = 'The calendar isn\'t available right now. Try again later.';
-    const SIGNED_OUT_WORDS = 'to see your club calendar.';
+    /** Signed out: the sentence above the Log in button (2.1.1: it no longer starts with "Log in"). */
+    const SIGNED_OUT_WORDS = 'Your booked sessions and your calendar link show here once you log in.';
+    /** 2.1.1: the line above the Add it to your calendar buttons. */
+    const ADD_INTRO_WORDS = 'Add it once and it keeps itself up to date: a new booking appears and a cancelled session goes.';
     const ANDROID_WORDS = 'On an Android phone, add it at calendar.google.com on a computer. It then shows on the phone.';
-    const PRIVACY_WORDS = 'Anyone with this link can see your calendar, so keep it to yourself. Google can take several hours to show a change; the club still emails you when a session is cancelled.';
+    /** 2.1.1: the Google Calendar app's sync steps, drawn by google_app_steps_html(). */
+    const GOOGLE_APP_TITLE = 'Using the Google Calendar app on your phone?';
+    const GOOGLE_APP_LEAD = 'A calendar you\'ve just added often has phone sync turned off. To turn it on (Android and iPhone):';
+    /** In order; *word* is drawn bold and {name} is the calendar's name (calendar_name()). */
+    const GOOGLE_APP_STEPS = array(
+        'Open the Google Calendar app on your phone.',
+        'Tap the Menu icon (☰) in the top-left corner.',
+        'Scroll to the bottom and tap *Settings*.',
+        'Find your Google account. If the club calendar isn\'t listed, tap *Show more*.',
+        'Tap {name}.',
+        'Turn *Sync* on. Give it a few minutes, then tap Menu (☰) and *Refresh*.',
+    );
+    /** 2.1.1: the link and Copy link, for any other calendar app. */
+    const OTHER_APP_TITLE = 'Another calendar app?';
+    const COPIED_WORDS = 'Copied';
+    const COPIED_STATUS_WORDS = 'Link copied';
+    /** 2.1.1: the privacy note in two parts; the first is drawn bold. */
+    const PRIVACY_KEEP_WORDS = 'Anyone with this link can see your calendar, so keep it to yourself.';
+    const PRIVACY_DELAY_WORDS = 'Google can take several hours to show a change; the club still emails you when a session is cancelled.';
+    /** 2.1.1: inside the Someone else has your link? card, once Make a new link is opened. */
     const NEW_LINK_WORDS = 'Your old link stops working. Remove the old calendar from your phone and add the new one.';
     const REMINDER_WORDS = 'Email me the day before each session I\'ve booked';
     const OFF_ADMIN_WORDS = 'The club calendar is switched off (Club Membership → Calendar).';
+    /** 2.1.1: a member's line above the Reminders card while the calendar is switched off. */
+    const OFF_MEMBER_WORDS = 'The club calendar isn\'t switched on yet.';
 
     private static $registered = false;
     /** The signing key, once read in this request. */
@@ -1477,28 +1501,100 @@ class TeamOversight_Calendar {
         return array('ok' => true, 'events' => $out);
     }
 
-    /** The page's styles and its Copy link script, once per request. */
+    /**
+     * The page's styles and its Copy link script, once per request.
+     * 2.1.1: cards, and every button drawn explicitly on a, button and
+     * summary (the theme styles button elements only and resets summary).
+     */
     private static function page_assets() {
         if (self::$page_assets_done) {
             return '';
         }
         self::$page_assets_done = true;
+        $blue = 'var(--wp--preset--color--accent-2,#1f4e9c)';
+        $btn = '.murvc-cal a.murvc-cal-btn,.murvc-cal button.murvc-cal-btn,.murvc-cal summary.murvc-cal-btn';
+        $btn_on = '.murvc-cal a.murvc-cal-btn:hover,.murvc-cal button.murvc-cal-btn:hover,.murvc-cal summary.murvc-cal-btn:hover,'
+            . '.murvc-cal a.murvc-cal-btn:focus,.murvc-cal button.murvc-cal-btn:focus,.murvc-cal summary.murvc-cal-btn:focus';
+        $sec = '.murvc-cal a.murvc-cal-btn.murvc-cal-btn-secondary,.murvc-cal button.murvc-cal-btn.murvc-cal-btn-secondary,.murvc-cal summary.murvc-cal-btn.murvc-cal-btn-secondary';
+        $sec_on = '.murvc-cal a.murvc-cal-btn.murvc-cal-btn-secondary:hover,.murvc-cal button.murvc-cal-btn.murvc-cal-btn-secondary:hover,.murvc-cal summary.murvc-cal-btn.murvc-cal-btn-secondary:hover,'
+            . '.murvc-cal a.murvc-cal-btn.murvc-cal-btn-secondary:focus,.murvc-cal button.murvc-cal-btn.murvc-cal-btn-secondary:focus,.murvc-cal summary.murvc-cal-btn.murvc-cal-btn-secondary:focus';
+        $ring = '.murvc-cal a.murvc-cal-btn:focus,.murvc-cal button.murvc-cal-btn:focus,.murvc-cal summary.murvc-cal-btn:focus,'
+            . '.murvc-cal summary.murvc-cal-more-sum:focus,.murvc-cal a.murvc-cal-textlink:focus,.murvc-cal input.murvc-cal-link:focus,.murvc-cal input.murvc-cal-tick:focus';
+        $ring_mouse = '.murvc-cal a.murvc-cal-btn:focus:not(:focus-visible),.murvc-cal button.murvc-cal-btn:focus:not(:focus-visible),.murvc-cal summary.murvc-cal-btn:focus:not(:focus-visible),'
+            . '.murvc-cal summary.murvc-cal-more-sum:focus:not(:focus-visible),.murvc-cal a.murvc-cal-textlink:focus:not(:focus-visible),.murvc-cal input.murvc-cal-tick:focus:not(:focus-visible)';
+        $muted = '#5a6372';
         return '<style>'
             . '.murvc-cal{max-width:720px;}'
-            . '.murvc-cal-buttons{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px;}'
-            . '.murvc-cal a.murvc-cal-btn,.murvc-cal button.murvc-cal-btn{display:inline-block;background:var(--wp--preset--color--accent-2,#1f4e9c);color:#fff;border:0;border-radius:6px;padding:10px 16px;font:inherit;font-weight:700;line-height:1.3;text-decoration:none;text-transform:none;cursor:pointer;}'
-            . '.murvc-cal a.murvc-cal-btn:hover,.murvc-cal button.murvc-cal-btn:hover{background:#13254a;color:#fff;}'
-            . '.murvc-cal a.murvc-cal-btn:focus,.murvc-cal button.murvc-cal-btn:focus{outline:3px solid #c8102e;outline-offset:2px;}'
-            . '.murvc-cal input.murvc-cal-link{width:100%;max-width:100%;font-size:14px;padding:6px 8px;box-sizing:border-box;}'
-            . '.murvc-cal-notice{border-left:4px solid #1f4e9c;background:#f2f5fa;padding:8px 12px;margin:0 0 16px;}'
-            . '.murvc-cal-notice.murvc-cal-error{border-left-color:#c8102e;}'
-            . '.murvc-cal-next{padding-left:1.2em;}'
-            . '.murvc-cal-note{font-size:0.95em;}'
+            . '.murvc-cal .murvc-cal-card{background:#fff;border:1px solid #d9dee6;border-radius:8px;padding:16px 20px;margin:0 0 20px;box-sizing:border-box;}'
+            . '.murvc-cal .murvc-cal-card h2{font-size:1.25em;line-height:1.3;margin:0 0 10px;padding:0;}'
+            . '.murvc-cal .murvc-cal-card h3{font-size:1.05em;line-height:1.3;margin:0 0 8px;padding:0;}'
+            . '.murvc-cal .murvc-cal-card p{margin:0 0 12px;}'
+            . '.murvc-cal .murvc-cal-card form{margin:0;}'
+            . '.murvc-cal .murvc-cal-card>:last-child,.murvc-cal .murvc-cal-card form>:last-child,.murvc-cal .murvc-cal-box>:last-child{margin-bottom:0;}'
+            . '.murvc-cal p.murvc-cal-muted{color:' . $muted . ';font-size:0.9em;}'
+            . '.murvc-cal p.murvc-cal-off{margin:0 0 12px;}'
+            . '.murvc-cal .murvc-cal-notice{border-left:4px solid ' . $blue . ';background:#f2f5fa;border-radius:0 6px 6px 0;padding:8px 12px;margin:0 0 16px;}'
+            . '.murvc-cal .murvc-cal-notice.murvc-cal-error{border-left-color:#c8102e;}'
+            // Buttons: primary club blue, secondary white with a club-blue border.
+            . '.murvc-cal .murvc-cal-buttons{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px;}'
+            . $btn . '{display:inline-block;box-sizing:border-box;margin:0;background:' . $blue . ';color:#fff;border:2px solid ' . $blue . ';border-radius:6px;padding:9px 16px;font:inherit;font-weight:700;line-height:1.3;text-align:center;text-decoration:none;text-transform:none;letter-spacing:normal;box-shadow:none;cursor:pointer;list-style:none;}'
+            . $btn_on . '{background:#13254a;border-color:#13254a;color:#fff;text-decoration:none;}'
+            . $sec . '{background:#fff;color:' . $blue . ';border-color:' . $blue . ';}'
+            . $sec_on . '{background:#eef2f9;color:#13254a;border-color:#13254a;}'
+            . '.murvc-cal summary.murvc-cal-btn::-webkit-details-marker{display:none;}'
+            . $ring . '{outline:3px solid #c8102e;outline-offset:2px;}'
+            . $ring_mouse . '{outline:none;}'
+            . '.murvc-cal a.murvc-cal-textlink{color:' . $blue . ';font-weight:600;text-decoration:underline;}'
+            . '.murvc-cal a.murvc-cal-textlink:hover{color:#13254a;}'
+            // The Google Calendar app's steps: a disclosure that looks clickable.
+            . '.murvc-cal details.murvc-cal-more{margin:0 0 4px;}'
+            . '.murvc-cal summary.murvc-cal-more-sum{display:inline-block;list-style:none;cursor:pointer;margin:0;padding:4px 2px;background:none;border:0;color:' . $blue . ';font-weight:700;line-height:1.4;text-decoration:none;}'
+            . '.murvc-cal summary.murvc-cal-more-sum::-webkit-details-marker{display:none;}'
+            . '.murvc-cal summary.murvc-cal-more-sum::before{content:"";display:inline-block;width:0.45em;height:0.45em;margin:0 0.65em 0.15em 0.15em;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(-45deg);vertical-align:middle;transition:transform 0.15s ease;}'
+            . '.murvc-cal details[open]>summary.murvc-cal-more-sum::before{transform:rotate(45deg);}'
+            . '.murvc-cal summary.murvc-cal-more-sum:hover{color:#13254a;text-decoration:underline;}'
+            . '.murvc-cal .murvc-cal-box{margin:8px 0 0;padding:12px 16px;background:#f7f9fc;border-radius:6px;}'
+            . '.murvc-cal ol.murvc-cal-steps{list-style:decimal;margin:0;padding:0 0 0 1.4em;}'
+            . '.murvc-cal ol.murvc-cal-steps li{margin:0 0 6px;padding:0;}'
+            . '.murvc-cal ol.murvc-cal-steps li:last-child{margin-bottom:0;}'
+            // Another calendar app: the link with Copy link beside it.
+            . '.murvc-cal .murvc-cal-other{margin:16px 0 0;padding:16px 0 0;border-top:1px solid #e6eaf0;}'
+            . '.murvc-cal label.murvc-cal-label{display:block;font-weight:600;margin:0 0 4px;}'
+            . '.murvc-cal .murvc-cal-copyrow{display:flex;gap:8px;align-items:stretch;}'
+            . '.murvc-cal input.murvc-cal-link{flex:1 1 auto;min-width:0;width:auto;max-width:none;margin:0;padding:8px 10px;font-size:14px;line-height:1.3;color:#1a1a1a;background:#f7f9fc;border:1px solid #b8c0cc;border-radius:6px;box-sizing:border-box;}'
+            . '.murvc-cal .murvc-cal-copyrow button.murvc-cal-btn{flex:0 0 auto;min-width:7.5em;white-space:nowrap;}'
+            . '.murvc-cal p.murvc-cal-copied{min-height:1.4em;margin:6px 0 0;font-size:0.9em;font-weight:600;color:#1d6b35;}'
+            // The privacy note as a callout.
+            . '.murvc-cal .murvc-cal-privacy{margin:16px 0 0;padding:10px 14px;background:#f2f5fa;border-left:4px solid ' . $blue . ';border-radius:0 6px 6px 0;}'
+            . '.murvc-cal .murvc-cal-privacy p{margin:0 0 4px;}'
+            . '.murvc-cal .murvc-cal-privacy p:last-child{margin:0;font-size:0.95em;color:#3d4554;}'
+            // In your calendar now: one row per event.
+            . '.murvc-cal ul.murvc-cal-events{list-style:none;margin:0;padding:0;}'
+            . '.murvc-cal li.murvc-cal-event{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 14px;margin:0;padding:10px 0;border-top:1px solid #e6eaf0;}'
+            . '.murvc-cal li.murvc-cal-event:first-child{border-top:0;padding-top:0;}'
+            . '.murvc-cal li.murvc-cal-event:last-child{padding-bottom:0;}'
+            . '.murvc-cal .murvc-cal-when{flex:0 0 auto;min-width:8.5em;font-weight:700;}'
+            . '.murvc-cal .murvc-cal-time{flex:0 0 auto;min-width:10em;color:' . $muted . ';}'
+            . '.murvc-cal .murvc-cal-what{flex:1 1 10em;min-width:0;}'
+            . '.murvc-cal .murvc-cal-venue{display:block;color:' . $muted . ';font-size:0.9em;}'
+            // Reminders: the tick beside its words.
+            . '.murvc-cal p.murvc-cal-check label{display:flex;gap:8px;align-items:flex-start;cursor:pointer;}'
+            . '.murvc-cal input.murvc-cal-tick{flex:0 0 auto;margin:0.25em 0 0;width:1.1em;height:1.1em;}'
+            . '@media (max-width:600px){'
+            . '.murvc-cal .murvc-cal-card{padding:14px 16px;}'
+            . $btn . '{display:block;width:100%;}'
+            . '.murvc-cal .murvc-cal-copyrow{flex-direction:column;}'
+            . '.murvc-cal input.murvc-cal-link{font-size:16px;}'
+            . '.murvc-cal li.murvc-cal-event{display:block;}'
+            . '.murvc-cal .murvc-cal-when,.murvc-cal .murvc-cal-time,.murvc-cal .murvc-cal-what{display:block;min-width:0;}'
+            . '}'
+            . '@media (prefers-reduced-motion:reduce){.murvc-cal summary.murvc-cal-more-sum::before{transition:none;}}'
             . '</style>'
             . '<script>(function(){document.addEventListener("click",function(e){'
             . 'var b=e.target&&e.target.closest?e.target.closest(".murvc-cal-copy"):null;if(!b){return;}'
             . 'var i=document.getElementById(b.getAttribute("data-target"));if(!i){return;}'
-            . 'var done=function(){b.textContent="Copied";};'
+            . 'var s=document.getElementById(b.getAttribute("data-status")||"");'
+            . 'var done=function(){b.textContent=b.getAttribute("data-done")||"Copied";if(s){s.textContent=s.getAttribute("data-words")||"";}};'
             . 'var pick=function(){i.focus();i.select();try{if(document.execCommand("copy")){done();}}catch(x){}};'
             . 'if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(i.value).then(done,pick);}else{pick();}'
             . '});})();</script>';
@@ -1518,11 +1614,7 @@ class TeamOversight_Calendar {
         }
         self::no_cache();
         if (!is_user_logged_in()) {
-            $back = self::current_page_url();
-            $login = class_exists('TeamOversight_Club_Documents_Route') && method_exists('TeamOversight_Club_Documents_Route', 'login_url')
-                ? TeamOversight_Club_Documents_Route::login_url($back)
-                : wp_login_url($back);
-            return '<div class="murvc-cal"><p class="murvc-cal-signin"><a href="' . esc_url($login) . '">Sign in</a> ' . esc_html(self::SIGNED_OUT_WORDS) . '</p></div>';
+            return self::page_assets() . '<div class="murvc-cal">' . self::signed_out_card() . '</div>';
         }
         $uid = get_current_user_id();
         $flash = self::take_member_flash($uid);
@@ -1535,16 +1627,63 @@ class TeamOversight_Calendar {
         if (!$on && $admin) {
             $html .= '<p class="murvc-cal-notice">' . esc_html(self::OFF_ADMIN_WORDS) . ' ' . esc_html('Your own link still answers, so you can test it.') . '</p>';
         }
+        $last = '';
         if ($on || $admin) {
-            $html .= self::link_part($uid);
+            $parts = self::link_part($uid);
+            $html .= $parts['top'];
+            $last = $parts['last'];
+        } else {
+            $html .= '<p class="murvc-cal-muted murvc-cal-off">' . esc_html(self::OFF_MEMBER_WORDS) . '</p>';
         }
-        $html .= '<h2>Reminders</h2>' . self::member_form_open($uid, 'reminders')
-            . '<p><label><input type="checkbox" name="reminders" value="1"' . (self::reminders_off($uid) ? '' : ' checked') . '> ' . esc_html(self::REMINDER_WORDS) . '</label></p>'
-            . '<p><button type="submit" class="murvc-cal-btn">Save</button></p></form>';
+        $html .= '<div class="murvc-cal-card murvc-cal-reminders"><h2>Reminders</h2>' . self::member_form_open($uid, 'reminders')
+            . '<p class="murvc-cal-check"><label><input type="checkbox" class="murvc-cal-tick" name="reminders" value="1"' . (self::reminders_off($uid) ? '' : ' checked') . '> <span>' . esc_html(self::REMINDER_WORDS) . '</span></label></p>'
+            . '<p><button type="submit" class="murvc-cal-btn">Save</button></p></form></div>';
+        return $html . $last . '</div>';
+    }
+
+    /**
+     * 2.1.1: signed out, a card with Log in (Ultimate Member's login page
+     * with a way back, else WordPress's) and, when the site has a sign-up
+     * page, New to the club? Create an account.
+     */
+    private static function signed_out_card() {
+        $back = self::current_page_url();
+        $login = class_exists('TeamOversight_Club_Documents_Route') && method_exists('TeamOversight_Club_Documents_Route', 'login_url')
+            ? TeamOversight_Club_Documents_Route::login_url($back)
+            : wp_login_url($back);
+        $register = class_exists('TeamOversight_Program_Booking') && method_exists('TeamOversight_Program_Booking', 'register_url')
+            ? (string) TeamOversight_Program_Booking::register_url($back)
+            : '';
+        $html = '<div class="murvc-cal-card murvc-cal-signin">'
+            . '<p>' . esc_html(self::SIGNED_OUT_WORDS) . '</p>'
+            . '<p><a class="murvc-cal-btn" href="' . esc_url($login) . '">Log in</a></p>';
+        if ($register !== '') {
+            $html .= '<p class="murvc-cal-new-account">' . esc_html('New to the club?') . ' <a class="murvc-cal-textlink" href="' . esc_url($register) . '">Create an account</a></p>';
+        }
         return $html . '</div>';
     }
 
-    /** The link, its buttons, what is in it now, the note and Make a new link. */
+    /**
+     * 2.1.1: the Google Calendar app's sync steps as an ordered list
+     * (GOOGLE_APP_STEPS; *word* drawn bold, {name} the calendar's name).
+     */
+    public static function google_app_steps_html($name) {
+        $items = '';
+        foreach (self::GOOGLE_APP_STEPS as $step) {
+            $text = (string) preg_replace('/\*([^*]+)\*/', '<strong>$1</strong>', esc_html($step));
+            $items .= '<li>' . str_replace('{name}', esc_html((string) $name), $text) . '</li>';
+        }
+        return '<ol class="murvc-cal-steps">' . $items . '</ol>';
+    }
+
+    /**
+     * The member's link part as two pieces: top (the Add it to your calendar
+     * card: buttons, the Android line, the Google Calendar app's steps, the
+     * link with Copy link, the privacy note; then the In your calendar now
+     * card) and last (the Someone else has your link? card with Make a new
+     * link, drawn after Reminders). When the link can't be read: top says
+     * so and last is ''.
+     */
     private static function link_part($user_id) {
         try {
             $link = self::link_for($user_id, true);
@@ -1552,39 +1691,59 @@ class TeamOversight_Calendar {
             $link = '';
         }
         if ($link === '') {
-            return '<p>' . esc_html('Your calendar link can\'t be shown right now. Try again in a few minutes.') . '</p>';
+            return array(
+                'top' => '<div class="murvc-cal-card murvc-cal-add"><h2>Add it to your calendar</h2><p>' . esc_html('Your calendar link can\'t be shown right now. Try again in a few minutes.') . '</p></div>',
+                'last' => '',
+            );
         }
         $name = self::calendar_name();
         $webcal = (string) preg_replace('#^https?://#i', 'webcal://', $link);
         $google = 'https://calendar.google.com/calendar/render?cid=' . rawurlencode($webcal);
         $outlook = 'https://outlook.live.com/calendar/0/addfromweb?url=' . rawurlencode($link) . '&name=' . rawurlencode($name);
-        $html = '<h2>Add it to your calendar</h2>'
-            . '<p class="murvc-cal-buttons">'
+        $html = '<div class="murvc-cal-card murvc-cal-add"><h2>Add it to your calendar</h2>'
+            . '<p>' . esc_html(self::ADD_INTRO_WORDS) . '</p>'
+            . '<div class="murvc-cal-buttons">'
             . '<a class="murvc-cal-btn" href="' . esc_url($google) . '" target="_blank" rel="noopener noreferrer">Google Calendar</a>'
             . '<a class="murvc-cal-btn" href="' . esc_url($webcal, array('webcal')) . '">iPhone, iPad and Mac</a>'
             . '<a class="murvc-cal-btn" href="' . esc_url($outlook) . '" target="_blank" rel="noopener noreferrer">Outlook</a>'
-            . '<button type="button" class="murvc-cal-btn murvc-cal-copy" data-target="murvc-cal-link">Copy link</button>'
-            . '</p>'
-            . '<p><label for="murvc-cal-link">Your calendar link</label><br><input type="text" id="murvc-cal-link" class="murvc-cal-link" readonly value="' . esc_attr($link) . '"></p>'
-            . '<p>' . esc_html(self::ANDROID_WORDS) . '</p>'
-            . '<p class="murvc-cal-note">' . esc_html(self::PRIVACY_WORDS) . '</p>';
+            . '</div>'
+            . '<p class="murvc-cal-muted murvc-cal-android">' . esc_html(self::ANDROID_WORDS) . '</p>'
+            . '<details class="murvc-cal-more"><summary class="murvc-cal-more-sum">' . esc_html(self::GOOGLE_APP_TITLE) . '</summary>'
+            . '<div class="murvc-cal-box"><p>' . esc_html(self::GOOGLE_APP_LEAD) . '</p>' . self::google_app_steps_html($name) . '</div></details>'
+            . '<div class="murvc-cal-other"><h3>' . esc_html(self::OTHER_APP_TITLE) . '</h3>'
+            . '<label class="murvc-cal-label" for="murvc-cal-link">Your calendar link</label>'
+            . '<div class="murvc-cal-copyrow">'
+            . '<input type="text" id="murvc-cal-link" class="murvc-cal-link" readonly value="' . esc_attr($link) . '">'
+            . '<button type="button" class="murvc-cal-btn murvc-cal-btn-secondary murvc-cal-copy" data-target="murvc-cal-link" data-status="murvc-cal-copied" data-done="' . esc_attr(self::COPIED_WORDS) . '">Copy link</button>'
+            . '</div>'
+            . '<p class="murvc-cal-copied" id="murvc-cal-copied" role="status" aria-live="polite" data-words="' . esc_attr(self::COPIED_STATUS_WORDS) . '"></p>'
+            . '</div>'
+            . '<div class="murvc-cal-privacy"><p><strong>' . esc_html(self::PRIVACY_KEEP_WORDS) . '</strong></p><p>' . esc_html(self::PRIVACY_DELAY_WORDS) . '</p></div>'
+            . '</div>';
         $next = self::next_events($user_id);
-        $html .= '<h2>What\'s in it now</h2>';
+        $html .= '<div class="murvc-cal-card murvc-cal-now"><h2>In your calendar now</h2>';
         if (!$next['ok']) {
             $html .= '<p>' . esc_html('What\'s in your calendar can\'t be shown right now. Try again in a few minutes.') . '</p>';
         } elseif (empty($next['events'])) {
             $html .= '<p>' . esc_html('Nothing from today on.') . '</p>';
         } else {
-            $html .= '<ul class="murvc-cal-next">';
+            $html .= '<ul class="murvc-cal-events">';
             foreach ($next['events'] as $event) {
-                $where = $event['venue_name'] !== '' ? ', ' . $event['venue_name'] : '';
-                $html .= '<li><strong>' . esc_html(self::date_words($event['date'])) . '</strong>, ' . esc_html(self::time_words($event) . ': ' . $event['title'] . $where) . '</li>';
+                $html .= '<li class="murvc-cal-event">'
+                    . '<strong class="murvc-cal-when">' . esc_html(self::date_words($event['date'])) . '</strong>'
+                    . '<span class="murvc-cal-time">' . esc_html(self::time_words($event)) . '</span>'
+                    . '<span class="murvc-cal-what"><span class="murvc-cal-title">' . esc_html($event['title']) . '</span>'
+                    . ($event['venue_name'] !== '' ? '<span class="murvc-cal-venue">' . esc_html($event['venue_name']) . '</span>' : '')
+                    . '</span></li>';
             }
             $html .= '</ul>';
         }
-        $html .= '<details class="murvc-cal-new"><summary>Make a new link</summary>' . self::member_form_open($user_id, 'new_link')
+        $html .= '</div>';
+        $last = '<div class="murvc-cal-card murvc-cal-reset"><h2>Someone else has your link?</h2>'
+            . '<details class="murvc-cal-new"><summary class="murvc-cal-btn murvc-cal-btn-secondary">Make a new link</summary>'
+            . '<div class="murvc-cal-box">' . self::member_form_open($user_id, 'new_link')
             . '<p>' . esc_html(self::NEW_LINK_WORDS) . '</p>'
-            . '<p><button type="submit" class="murvc-cal-btn">Make a new link</button></p></form></details>';
-        return $html;
+            . '<p><button type="submit" class="murvc-cal-btn">Yes, make a new link</button></p></form></div></details></div>';
+        return array('top' => $html, 'last' => $last);
     }
 }
