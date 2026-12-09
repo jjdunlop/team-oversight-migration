@@ -3038,6 +3038,13 @@ class TeamOversight_Programs {
                     $tabs['refund'] = 'To refund';
                 }
             }
+            // 2.2.0 (spec 6): the label carries Needs you's count while it has rows.
+            if (isset($tabs['refund']) && class_exists('TeamOversight_Program_Changes') && method_exists('TeamOversight_Program_Changes', 'needs_you')) {
+                $needs = count(TeamOversight_Program_Changes::needs_you($program_key));
+                if ($needs > 0) {
+                    $tabs['refund'] = 'To refund (' . $needs . ')';
+                }
+            }
             // 2.1.0 (spec 2.4.1): the Emails tab, on the same test as To refund.
             if (isset($tabs['refund']) && class_exists('TeamOversight_Program_Emails') && method_exists('TeamOversight_Program_Emails', 'render_tab')) {
                 $tabs['emails'] = 'Emails';
@@ -3052,6 +3059,12 @@ class TeamOversight_Programs {
         <div class="wrap">
             <h1><?php echo $program ? esc_html($program['name']) : 'Program'; ?> — Attendance</h1>
             <?php echo $tick_notice; ?>
+            <?php
+            // 2.2.0 (spec 6): members' changes that need a look, while there are alerts in the last 14 days.
+            if ($program && class_exists('TeamOversight_Log') && class_exists('TeamOversight_Program_Changes')) {
+                TeamOversight_Log::render_alert_notice(array(TeamOversight_Program_Changes::ALERT_TYPE), 'Members\' changes that need a look (last 14 days): see Needs you on the To refund tab.', 14);
+            }
+            ?>
             <?php if (!$program): ?>
                 <p>This program is no longer configured. Add it in <a href="<?php echo admin_url('admin.php?page=club-programs-settings'); ?>">Settings</a>.</p>
             <?php else: ?>

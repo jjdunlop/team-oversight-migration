@@ -114,6 +114,30 @@ class TeamOversight_Program_Changes {
     /** The refusal codes that send the member back to the Change view (the list drawn again); every other goes to Your bookings. */
     const VIEW_CODES = array('target_gone', 'target_same', 'target_cancelled', 'target_closed', 'target_started', 'target_held', 'target_in_cart', 'target_full', 'price');
 
+    // Stage 3, Cancel (spec 3.6, 3.7, 4.3, 4.8, 5.1 to 5.3, 6).
+    /** The Square card gateway's id and the prefix of its order metas. */
+    const SQUARE_GATEWAY = 'square_credit_card';
+    const SQ_META = '_wc_square_credit_card_';
+    /** A cancel refused with these codes goes back to the Cancel view (the new figure on screen). */
+    const CANCEL_VIEW_CODES = array('amount_changed');
+    const COMMITTEE_HAS_WORDS = 'This one couldn\'t be refunded automatically. The committee has it.';
+    const ASK_COMMITTEE_WORDS = 'Ask the committee.';
+    const FINISHING_WORDS = 'This session is cancelled. The committee is finishing the record of it.';
+    const FAILED_WORDS = 'The refund didn\'t go through, so your booking stands. The committee has been told.';
+    const UNKNOWN_WORDS = 'We couldn\'t confirm the refund with the card processor, so your booking stands for now. The committee has been told and will check.';
+    const MAY_REFUNDED_WORDS = 'Square may already have refunded this line for a member\'s cancel: see Needs you below first';
+    const SETTLING_ROW_WORDS = 'A member\'s change stopped part way. The site settles it on its next check; committee refunds on this order are refused until then.';
+    /** Square's error codes that may come after a refund was made (5.1): unknown, never failed. */
+    const SERVER_ERROR_CODES = array('INTERNAL_SERVER_ERROR', 'SERVICE_UNAVAILABLE', 'GATEWAY_TIMEOUT');
+    /** Recent member changes: the last 60 days, at most 200 rows. */
+    const RECENT_DAYS = 60;
+    const RECENT_MAX = 200;
+    /** The sweep's own named lock (+ 12 hex of md5 of the table prefix) and the most rows it settles a tick. */
+    const SWEEP_LOCK_PREFIX = 'murvc_prog_changes_sweep_';
+    const SWEEP_MAX = 50;
+    /** Mark handled's and Square shows the refund's notice, kept for one redisplay (+ the user id). */
+    const FLASH_PREFIX = 'murvc_prog_change_flash_';
+
     /**
      * Seconds a committee refund waits for the order lock. A static so a
      * test can shorten the wait; nothing else changes it.
@@ -607,36 +631,54 @@ class TeamOversight_Program_Changes {
     }
 
     /**
-     * Spec 4.1: what a Your bookings row offers. array(swap, reason): swap
-     * true draws the Change link; else, while an action is open to the
-     * account, one short reason (Changes closed, Changed 3 times, the going
-     * through words, else Ask the committee to change this one); with no
-     * action open, nothing at all. $cancel_open: stage 3 adds the Cancel
-     * link and its money rules; until then callers pass false.
+     * Spec 4.1: what a Your bookings row offers. array(swap, cancel,
+     * reason): swap true draws the Change link (3.3 passed), cancel true the
+     * Cancel link (3.3 and 3.6 passed; the figure isn't shown in the list);
+     * when neither shows while an action is open to the account, one short
+     * reason: Changes closed, Changed 3 times, the line's going through
+     * words, the order's going through words (3.6 rule 12 on a claimed or
+     * refunding row), else Ask the committee to change this one (to cancel
+     * this one when only Cancel is open). With no action open, nothing.
      */
     public static function line_actions($key, array $f, array $setup, $user_id, $swap_open, $cancel_open = false) {
         if (!$swap_open && !$cancel_open) {
-            return array('swap' => false, 'reason' => '');
+            return array('swap' => false, 'cancel' => false, 'reason' => '');
         }
-        $code = self::source_problem($key, $f, $setup, $user_id, $swap_open ? 'swap' : 'cancel');
-        if ($swap_open && $code === '') {
-            return array('swap' => true, 'reason' => '');
+        $swap_code = $swap_open ? self::source_problem($key, $f, $setup, $user_id, 'swap') : null;
+        $cancel_code = $cancel_open ? self::cancel_problem($key, $f, $setup, $user_id) : null;
+        $out = array('swap' => $swap_code === '', 'cancel' => $cancel_code === '', 'reason' => '');
+        if ($out['swap'] || $out['cancel']) {
+            return $out;
         }
-        if ($code === 'deadline') {
-            return array('swap' => false, 'reason' => self::CLOSED_ROW_WORDS);
-        }
-        if ($code === 'limit') {
+        $codes = array_values(array_filter(array($swap_code, $cancel_code), 'is_string'));
+        if (in_array('deadline', $codes, true)) {
+            $out['reason'] = self::CLOSED_ROW_WORDS;
+        } elseif ($swap_code === 'limit') {
             $n = count($f['swaps']);
-            return array('swap' => false, 'reason' => 'Changed ' . ($n === 1 ? 'once' : $n . ' times'));
+            $out['reason'] = 'Changed ' . ($n === 1 ? 'once' : $n . ' times');
+        } elseif (in_array('going_through', $codes, true)) {
+            $out['reason'] = self::LINE_BUSY_WORDS;
+        } elseif ($cancel_code === 'order_busy') {
+            $out['reason'] = self::ORDER_BUSY_ROW_WORDS;
+        } else {
+            $out['reason'] = $swap_open ? self::ASK_CHANGE_WORDS : self::ASK_CANCEL_WORDS;
         }
-        if ($code === 'going_through') {
-            return array('swap' => false, 'reason' => self::LINE_BUSY_WORDS);
-        }
-        return array('swap' => false, 'reason' => $swap_open ? self::ASK_CHANGE_WORDS : self::ASK_CANCEL_WORDS);
+        return $out;
     }
 
-    /** A refusal code in the member's words (the post's notice and the Change view). */
-    public static function problem_words($code, array $setup = array(), $count = 0) {
+    /**
+     * A refusal code in the member's words (the post's notice, the Change
+     * and Cancel views). $action 'cancel' words the fallback as Ask the
+     * committee to cancel this one, and the money rules' codes (3.6) with
+     * their reason first.
+     */
+    public static function problem_words($code, array $setup = array(), $count = 0, $action = 'swap') {
+        if ($action === 'cancel') {
+            $money = self::money_words((string) $code);
+            if ($money !== '') {
+                return $money;
+            }
+        }
         switch ((string) $code) {
             case 'switch_off':
                 return self::SWITCH_OFF_WORDS;
@@ -674,7 +716,7 @@ class TeamOversight_Program_Changes {
             case 'price':
                 return self::PRICE_WORDS;
         }
-        return self::ASK_CHANGE_WORDS . '.';
+        return ($action === 'cancel' ? self::ASK_CANCEL_WORDS : self::ASK_CHANGE_WORDS) . '.';
     }
 
     /**
@@ -1197,7 +1239,7 @@ class TeamOversight_Program_Changes {
             'code' => (string) $code,
             'message' => (string) $message,
             'change_id' => intval($change_id),
-            'back' => in_array((string) $code, self::VIEW_CODES, true) ? 'view' : 'list',
+            'back' => (in_array((string) $code, self::VIEW_CODES, true) || in_array((string) $code, self::CANCEL_VIEW_CODES, true)) ? 'view' : 'list',
         );
     }
 
@@ -1249,6 +1291,1514 @@ class TeamOversight_Program_Changes {
     }
 
     // ------------------------------------------------------------------
+    // Cancel (stage 3): the money helpers (spec 3.6, 3.7, 4.8 F, 5.1, 5.3)
+    // ------------------------------------------------------------------
+
+    /**
+     * Spec 3.7: R cents split over the line's own totals. T = get_total()
+     * in cents (ex GST), X_r = each rate's tax in cents; g_r = round(R * X_r
+     * / (T + sum X)), refund_total = R - sum g_r. The parts add up to R
+     * exactly; a line that paid nothing gives all of R as refund_total and
+     * every rate 0. $item: an order line, or array(total => cents, taxes =>
+     * rate => cents) for the tests. Returns array(total, taxes), in cents.
+     */
+    public static function gst_split($item, $cents) {
+        $cents = max(0, intval($cents));
+        $total = 0;
+        $taxes = array();
+        if ($item instanceof WC_Order_Item_Product) {
+            $total = self::cents($item->get_total());
+            $t = $item->get_taxes();
+            foreach ((isset($t['total']) && is_array($t['total'])) ? $t['total'] : array() as $rate => $amount) {
+                $taxes[$rate] = is_numeric($amount) ? self::cents($amount) : 0;
+            }
+        } elseif (is_array($item)) {
+            $total = isset($item['total']) ? intval($item['total']) : 0;
+            foreach ((isset($item['taxes']) && is_array($item['taxes'])) ? $item['taxes'] : array() as $rate => $amount) {
+                $taxes[$rate] = intval($amount);
+            }
+        }
+        $sum = $total + array_sum($taxes);
+        $out = array('total' => $cents, 'taxes' => array());
+        foreach ($taxes as $rate => $x) {
+            $g = $sum > 0 ? (int) round($cents * $x / $sum) : 0;
+            $out['taxes'][$rate] = $g;
+            $out['total'] -= $g;
+        }
+        return $out;
+    }
+
+    /**
+     * Spec 5.1: Square's or WooCommerce's refusal message as `failed`
+     * (Square moved no money) or `unknown`. Run only after a fresh read
+     * found that nothing moved.
+     */
+    public static function classify_refund_error($message) {
+        $m = trim((string) $message);
+        if (preg_match('/Refund Failed: \[([A-Z][A-Z0-9_]*)\]/', $m, $hit)) {
+            return in_array($hit[1], self::SERVER_ERROR_CODES, true) ? 'unknown' : 'failed';
+        }
+        if (strpos($m, 'Refund Failed: REJECTED - ') !== false || strpos($m, 'Refund Failed: FAILED - ') !== false) {
+            return 'failed';
+        }
+        foreach (array('Refunds must be made within ', 'Could not find original transaction tender') as $start) {
+            if (strpos($m, $start) === 0) {
+                return 'failed';
+            }
+        }
+        if (in_array($m, array('The payment gateway for this order does not exist.', 'The payment gateway for this order does not support automatic refunds.'), true)) {
+            return 'failed';
+        }
+        return 'unknown';
+    }
+
+    /**
+     * Spec 4.8 F: what the cancel's re-read compares with: the counts of
+     * the order's Square refund ids (sq) and refund amounts (sa), and the
+     * line's _reduced_stock (rs) and _restock_refunded_items (rri).
+     */
+    public static function square_snapshot($order, $item) {
+        $out = array('sq' => 0, 'sa' => 0, 'rs' => 0, 'rri' => 0);
+        if ($order instanceof WC_Order) {
+            $out['sq'] = count(self::square_values($order, 'refund_trans_id'));
+            $out['sa'] = count(self::square_values($order, 'refund_amount'));
+        }
+        if ($item instanceof WC_Order_Item_Product) {
+            $out['rs'] = intval($item->get_meta('_reduced_stock', true));
+            $out['rri'] = intval($item->get_meta('_restock_refunded_items', true));
+        }
+        return $out;
+    }
+
+    /** A row's snap read back (array of sq, sa, rs, rri), or null when it can't be. */
+    public static function read_snap($text) {
+        $data = (is_string($text) && $text !== '') ? json_decode($text, true) : null;
+        if (!is_array($data) || !isset($data['sq'], $data['sa'], $data['rs'], $data['rri'])) {
+            return null;
+        }
+        return array('sq' => intval($data['sq']), 'sa' => intval($data['sa']), 'rs' => intval($data['rs']), 'rri' => intval($data['rri']));
+    }
+
+    /** The values of one of Square's order metas (SQ_META + $name), in meta id order. */
+    private static function square_values($order, $name) {
+        $metas = array();
+        foreach ((array) $order->get_meta(self::SQ_META . $name, false) as $meta) {
+            $data = (is_object($meta) && method_exists($meta, 'get_data')) ? $meta->get_data() : null;
+            if (is_array($data) && array_key_exists('value', $data)) {
+                $metas[] = array(isset($data['id']) ? intval($data['id']) : 0, is_scalar($data['value']) ? (string) $data['value'] : '');
+            }
+        }
+        usort($metas, function ($a, $b) {
+            return $a[0] - $b[0];
+        });
+        return array_map(function ($m) {
+            return $m[1];
+        }, $metas);
+    }
+
+    /**
+     * Spec 5.3: the Square refunds added to the order since $snap, paired:
+     * the order's refund ids and refund amounts in meta id order, the ones
+     * beyond the snap's counts, the k-th new id with the k-th new amount
+     * (Square adds both in one call). array(id, cents (null when unpaired)).
+     */
+    public static function new_square_refunds($order, array $snap) {
+        if (!($order instanceof WC_Order)) {
+            return array();
+        }
+        $ids = array_slice(self::square_values($order, 'refund_trans_id'), max(0, intval(isset($snap['sq']) ? $snap['sq'] : 0)));
+        $amounts = array_slice(self::square_values($order, 'refund_amount'), max(0, intval(isset($snap['sa']) ? $snap['sa'] : 0)));
+        $out = array();
+        foreach (array_values($ids) as $k => $id) {
+            $out[] = array('id' => $id, 'cents' => (isset($amounts[$k]) && is_numeric($amounts[$k])) ? self::cents($amounts[$k]) : null);
+        }
+        return $out;
+    }
+
+    /** Every cancel row of these lines (item id => the line's newest cancel row), one query. */
+    private static function cancel_rows(array $item_ids) {
+        global $wpdb;
+        $ids = array_values(array_unique(array_filter(array_map('intval', $item_ids), function ($id) {
+            return $id > 0;
+        })));
+        $out = array();
+        if (empty($ids) || !self::table_exists()) {
+            return $out;
+        }
+        foreach (array_chunk($ids, 1000) as $chunk) {
+            $in = implode(',', $chunk);
+            foreach ((array) $wpdb->get_results('SELECT * FROM ' . self::table() . " WHERE kind = 'cancel' AND order_item_id IN ({$in}) ORDER BY id", ARRAY_A) as $row) {
+                $out[intval($row['order_item_id'])] = $row;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Spec 4.5 and 4.23: the lines a member cancelled (a cancel row that
+     * went_through(), handled or not): item id => the row. One query. Undo
+     * cancel and the club-cancel top-up read this.
+     */
+    public static function member_cancelled_items(array $item_ids) {
+        $out = array();
+        foreach (self::cancel_rows($item_ids) as $item_id => $row) {
+            if (self::went_through($row)) {
+                $out[$item_id] = $row;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Spec 6: the lines Square may already have refunded for a member's
+     * cancel (an `unrecorded` or `unknown` cancel row not yet handled):
+     * item id => the row. One query. The To refund list marks them.
+     */
+    public static function unsettled_square_items(array $item_ids) {
+        $out = array();
+        foreach (self::cancel_rows($item_ids) as $item_id => $row) {
+            if (in_array((string) $row['state'], array('unrecorded', 'unknown'), true) && self::is_open($row)) {
+                $out[$item_id] = $row;
+            }
+        }
+        return $out;
+    }
+
+    /** Whether a row's outcome isn't handled yet (handled_ts NULL). */
+    private static function is_open(array $row) {
+        return !isset($row['handled_ts']) || $row['handled_ts'] === null || $row['handled_ts'] === '';
+    }
+
+    /**
+     * Spec 3.3 then 3.6 for a cancel: the first rule the line fails, as a
+     * code, or '' when the member can cancel it here. $own: this request's
+     * own claim.
+     */
+    public static function cancel_problem($key, $f, array $setup, $user_id, $own = 0, $now = null) {
+        $code = self::source_problem($key, $f, $setup, $user_id, 'cancel', $own, $now);
+        if ($code !== '') {
+            return $code;
+        }
+        // A cancel is claimed once per line: a row that isn't refused or busy is never taken over.
+        $existing = self::cancel_row_of($f);
+        if (is_array($existing) && intval($existing['id']) !== intval($own) && !in_array((string) $existing['state'], array('refused', 'busy'), true)) {
+            return 'cancel_claimed';
+        }
+        $money = self::cancel_money($key, $f, $own);
+        return $money['code'];
+    }
+
+    /**
+     * Spec 3.6 and 3.7: the money rules of a cancel and its figure, for a
+     * line that passed 3.3. Returns array(code ('' when every rule holds),
+     * r (the refund in cents: withdrawal()'s, never above what is left on
+     * the order), w (withdrawal() of this line), paid (what the line paid
+     * incl. GST, cents)). $f: read_lines()' facts (fresh inside the lock).
+     */
+    public static function cancel_money($key, array $f, $own = 0) {
+        $out = array('code' => '', 'r' => 0, 'w' => null, 'paid' => 0);
+        $order = $f['order'];
+        $item = $f['item'];
+        $key = (string) $key;
+        $item_id = intval($f['item_id']);
+        if (!($order instanceof WC_Order) || !($item instanceof WC_Order_Item_Product)) {
+            $out['code'] = 'not_yours';
+            return $out;
+        }
+        $out['paid'] = self::cents((float) $item->get_total() + (float) $item->get_total_tax());
+        $fail = function ($code) use (&$out) {
+            $out['code'] = $code;
+            return $out;
+        };
+        // 13. The email and refund gate: a staging copy never calls Square.
+        if (!class_exists('TeamOversight_Offers') || !TeamOversight_Offers::emails_live()) {
+            return $fail('gate_closed');
+        }
+        // 12. No other row on the order unsettled (claimed or refunding first: its own words).
+        $rows = self::rows_for_order(intval($f['order_id']));
+        foreach ($rows as $r) {
+            if (intval($own) > 0 && intval($r['id']) === intval($own)) {
+                continue;
+            }
+            if ($r['state'] === 'claimed' || $r['state'] === 'refunding') {
+                return $fail('order_busy');
+            }
+        }
+        foreach ($rows as $r) {
+            if (intval($own) > 0 && intval($r['id']) === intval($own)) {
+                continue;
+            }
+            if (in_array($r['state'], array('failed', 'unknown', 'unrecorded'), true) && self::is_open($r)) {
+                return $fail('order_unsettled');
+            }
+        }
+        // 1 to 5. A captured, full card payment through Square, with its tender and young enough to refund.
+        if ((string) $order->get_payment_method() !== self::SQUARE_GATEWAY) {
+            return $fail('not_square');
+        }
+        if ((string) $order->get_meta(self::SQ_META . 'charge_captured', true) !== 'yes') {
+            return $fail('not_captured');
+        }
+        if ((string) $order->get_meta(self::SQ_META . 'charge_type', true) === 'partial') {
+            return $fail('partial_charge');
+        }
+        if (trim((string) $order->get_meta(self::SQ_META . 'authorization_code', true)) === '') {
+            return $fail('no_tender');
+        }
+        $version = trim((string) $order->get_meta(self::SQ_META . 'square_version', true));
+        if ($version === '' || version_compare($version, '2.2', '<')) {
+            return $fail('payment_age');
+        }
+        $trans = trim((string) $order->get_meta(self::SQ_META . 'trans_date', true));
+        $trans_ts = $trans !== '' ? strtotime($trans) : false;
+        $limit_ts = $trans_ts ? strtotime('+' . self::MEMBER_REFUND_MAX_DAYS . ' days', $trans_ts) : false;
+        if (!$limit_ts || current_time('timestamp') >= $limit_ts) {
+            return $fail('payment_age');
+        }
+        // 6. Fewer than 15 refunds through the card on the order.
+        $through_card = 0;
+        foreach ($order->get_refunds() as $refund) {
+            if ($refund instanceof WC_Order_Refund && $refund->get_refunded_payment()) {
+                $through_card++;
+            }
+        }
+        if ($through_card >= self::MEMBER_REFUND_CAP) {
+            return $fail('refund_cap');
+        }
+        // 7. The line's full price known, and no refund on it.
+        if ($f['full_cents'] === null) {
+            return $fail('no_full_price');
+        }
+        if (TeamOversight_Programs::refund_state(max(1, intval($f['qty'])), $out['paid'] / 100, $f['refund']) !== 'none') {
+            return $fail('line_refunded');
+        }
+        // 8. The order keeps the program's tiers.
+        $tiers = $order->get_meta(TeamOversight_Program_Booking::ORDER_TIERS_META, true);
+        if (!is_array($tiers) || !isset($tiers[$key]) || !is_array($tiers[$key])) {
+            return $fail('no_tiers');
+        }
+        // 9. No refund tied to no line, and no coupon.
+        $w = TeamOversight_Program_Booking::withdrawal($order, $key, array($item_id));
+        $out['w'] = $w;
+        if (intval($w['unlinked']) !== 0) {
+            return $fail('unlinked');
+        }
+        if (intval($w['coupons']) !== 0) {
+            return $fail('coupon');
+        }
+        // 10 and 11: the order's other lines.
+        $others = array();
+        foreach ($order->get_items() as $other_id => $other) {
+            if ($other instanceof WC_Order_Item_Product && intval($other_id) !== $item_id) {
+                $others[intval($other_id)] = $other;
+            }
+        }
+        $other_refunds = TeamOversight_Programs::refunds_for_items(array_keys($others));
+        $kept_any = false;
+        foreach ($others as $other_id => $other) {
+            $other_paid = (float) $other->get_total() + (float) $other->get_total_tax();
+            $state = TeamOversight_Programs::refund_state(max(1, intval($other->get_quantity())), $other_paid, isset($other_refunds[$other_id]) ? $other_refunds[$other_id] : null);
+            if ($state === 'full') {
+                continue;
+            }
+            $kept_any = true;
+            $entry = TeamOversight_Program_Sessions::program_of_product(intval($other->get_product_id()));
+            if ($entry !== null && (string) $entry['key'] === $key && $entry['kind'] === 'dated'
+                && (string) get_post_meta(intval($other->get_variation_id()), TeamOversight_Program_Sessions::META_STATE, true) === 'cancelled') {
+                return $fail('other_club_cancelled');
+            }
+        }
+        $remaining = self::cents($order->get_remaining_refund_amount());
+        $out['r'] = min(max(0, intval($w['refund'])), max(0, $remaining));
+        if ($kept_any && $remaining - $out['r'] <= 0) {
+            return $fail('last_money');
+        }
+        return $out;
+    }
+
+    /** Spec 3.6: a money rule's reason for the member, then where to go (the Cancel view and the post's notice); '' for any other code. */
+    private static function money_words($code) {
+        $ask = ' ' . self::ASK_CANCEL_WORDS . '.';
+        switch ((string) $code) {
+            case 'gate_closed':
+                return 'Refunds can\'t be made from this site right now.' . $ask;
+            case 'order_busy':
+                return self::ORDER_BUSY_ROW_WORDS;
+            case 'order_unsettled':
+                return 'Another change on this order is with the committee.' . $ask;
+            case 'not_square':
+            case 'not_captured':
+            case 'partial_charge':
+            case 'no_tender':
+                return 'The payment for this order can\'t be refunded from here.' . $ask;
+            case 'payment_age':
+                return 'The payment for this order is too old to refund from here.' . $ask;
+            case 'refund_cap':
+                return 'This order has had too many refunds to refund from here.' . $ask;
+            case 'no_full_price':
+            case 'no_tiers':
+            case 'unlinked':
+                return 'The refund for this order can\'t be worked out here.' . $ask;
+            case 'coupon':
+                return 'This order used a coupon or credit, so its refund can\'t be worked out here.' . $ask;
+            case 'line_refunded':
+                return 'This booking already has a refund on it.' . $ask;
+            case 'other_club_cancelled':
+                return 'The club cancelled another session on this order and it hasn\'t been refunded yet.' . $ask;
+            case 'last_money':
+                return 'This refund would use up what is left on the order while you keep other sessions on it.' . $ask;
+        }
+        return '';
+    }
+
+    // ------------------------------------------------------------------
+    // Cancel (stage 3): the view and the writer (spec 4.3, 4.5, 4.8)
+    // ------------------------------------------------------------------
+
+    /**
+     * Spec 4.3: what the Cancel view draws for one line. array(problem
+     * (words, '' when the view can draw), item_id, from, row (the session,
+     * with end), order_id, r, paid, kept (sessions kept on the order), pct
+     * (the order's discount now), pct_after, offer_change (decision 2: the
+     * Change link), deadline_words). The figure is worked out fresh here and
+     * posted back as `shown`.
+     */
+    public static function cancel_view($key, $item_id, $user_id) {
+        $out = array('problem' => '', 'item_id' => intval($item_id), 'from' => 0, 'row' => null, 'order_id' => 0, 'r' => 0, 'paid' => 0,
+            'kept' => 0, 'pct' => 0, 'pct_after' => 0, 'offer_change' => false, 'deadline_words' => '');
+        $key = (string) $key;
+        $user_id = intval($user_id);
+        if (!self::table_exists() || !self::open_to($key, 'cancel', $user_id) || !TeamOversight_Program_Booking::bookable($key) || !TeamOversight_Program_Sessions::selling($key)) {
+            $out['problem'] = self::SWITCH_OFF_WORDS;
+            return $out;
+        }
+        $setup = TeamOversight_Program_Setup::get($key);
+        $f = self::line_facts($item_id);
+        $existing = is_array($f) && intval($f['customer']) === $user_id ? self::cancel_row_of($f) : null;
+        if (is_array($existing) && !in_array((string) $existing['state'], array('refused', 'busy'), true)) {
+            $out['problem'] = self::existing_cancel_answer($existing)['message'];
+            return $out;
+        }
+        $code = self::source_problem($key, $f, $setup, $user_id, 'cancel');
+        $money = null;
+        if ($code === '') {
+            $money = self::cancel_money($key, $f);
+            $code = $money['code'];
+        }
+        if ($code !== '') {
+            $out['problem'] = self::problem_words($code, $setup, is_array($f) ? count($f['swaps']) : 0, 'cancel');
+            return $out;
+        }
+        $row = $f['row'];
+        $row['end'] = TeamOversight_Program_Sessions::session_end($row);
+        $now = TeamOversight_Program_Booking::withdrawal($f['order'], $key, array());
+        $out['from'] = intval($f['variation_id']);
+        $out['row'] = $row;
+        $out['order_id'] = intval($f['order_id']);
+        $out['r'] = intval($money['r']);
+        $out['paid'] = intval($money['paid']);
+        $out['kept'] = intval($money['w']['kept_count']);
+        $out['pct'] = intval($now['pct']);
+        $out['pct_after'] = intval($money['w']['pct']);
+        $out['deadline_words'] = TeamOversight_Program_Sessions::change_words($setup);
+        // Decision 2: offer Change when it is open, the line can move, a session can take it, and the cancel returns less than it paid.
+        if ($out['r'] < $out['paid'] && self::open_to($key, 'swap', $user_id) && self::source_problem($key, $f, $setup, $user_id, 'swap') === ''
+            && !empty(self::swap_targets($key, $f, $setup, $user_id))) {
+            $out['offer_change'] = true;
+        }
+        return $out;
+    }
+
+    /** The line's cancel row (claim key cancel|ITEM) from its read_lines() facts, or null. */
+    private static function cancel_row_of($f) {
+        if (!is_array($f) || empty($f['journal'])) {
+            return null;
+        }
+        foreach ($f['journal'] as $j) {
+            if ((string) $j['claim_key'] === 'cancel|' . intval($f['item_id'])) {
+                return $j;
+            }
+        }
+        return null;
+    }
+
+    /** Spec 4.5: the answer when the line's cancel was claimed before (a double click, a second tab, a refresh). */
+    private static function existing_cancel_answer(array $row) {
+        $id = intval($row['id']);
+        switch ((string) $row['state']) {
+            case 'claimed':
+            case 'refunding':
+                return self::answer(false, (string) $row['state'], 'claimed', self::CLAIMED_WORDS, $id);
+            case 'done':
+                return self::answer(true, 'done', 'done', self::cancel_done_words((string) $row['from_date'], intval($row['amount_cents'])), $id);
+            case 'unrecorded':
+                return self::answer(true, 'unrecorded', 'unrecorded', self::FINISHING_WORDS, $id);
+        }
+        return self::answer(false, (string) $row['state'], 'unsettled', self::is_open($row) ? self::COMMITTEE_HAS_WORDS : self::ASK_COMMITTEE_WORDS, $id);
+    }
+
+    /** Spec 4.8 H: "Cancelled: Sun 24 Jan 2027. $8.00 is going back to the card you paid with. It can take a few days to show." */
+    private static function cancel_done_words($date, $cents) {
+        $head = 'Cancelled: ' . self::date_words($date) . '.';
+        if (intval($cents) <= 0) {
+            return $head . ' There\'s no refund, as the Book page showed.';
+        }
+        return $head . ' ' . self::money(intval($cents)) . ' is going back to the card you paid with. It can take a few days to show.';
+    }
+
+    /** Spec 4.8 J: the unrecorded notice. */
+    private static function cancel_unrecorded_words($date, $cents) {
+        $head = 'Cancelled: ' . self::date_words($date) . '.';
+        if (intval($cents) <= 0) {
+            return $head . ' There\'s no refund, as the Book page showed. The site couldn\'t finish recording it, so the committee has been told.';
+        }
+        return $head . ' ' . self::money(intval($cents)) . ' is going back to the card you paid with. The site couldn\'t finish recording it, so the committee has been told and will finish it.';
+    }
+
+    /** Cents as "$8.00". */
+    private static function money($cents) {
+        return '$' . number_format(intval($cents) / 100, 2);
+    }
+
+    /**
+     * Spec 4.8: cancel one booked line for the account whose booking it is,
+     * refunding the card by the withdrawal rule. Returns swap_line()'s
+     * shape (ok, state, code, message, change_id, back: 'view' when the
+     * figure changed, so the Cancel view draws the new one).
+     *
+     * A: the account, the program, bookable, selling and the switch; the
+     * line's cancel claimed before answers from its row; a line no longer
+     * on `from` is refused with no row; then 3.3 and 3.6. B: the claim
+     * (cancel|ITEM; a refused or busy row is taken over, every per-attempt
+     * column rewritten). C: the order lock. D to J in cancel_locked().
+     * After the lock: after_cancel() for a cancel that went through.
+     */
+    public static function cancel_line($key, $item_id, $from, $shown_cents, $user_id, $actor = 'member') {
+        $key = (string) $key;
+        $item_id = intval($item_id);
+        $from = intval($from);
+        $shown_cents = intval($shown_cents);
+        $user_id = intval($user_id);
+        if ($user_id <= 0) {
+            return self::answer(false, '', 'login', 'Log in to cancel a booking.');
+        }
+        if ($key === '' || !class_exists('TeamOversight_Programs') || !is_array(TeamOversight_Programs::get_program($key))) {
+            return self::answer(false, '', 'program', 'That program isn\'t on sale.');
+        }
+        if (!self::table_exists() || !self::open_to($key, 'cancel', $user_id)
+            || !TeamOversight_Program_Booking::bookable($key) || !TeamOversight_Program_Sessions::selling($key)) {
+            return self::answer(false, '', 'switch_off', self::SWITCH_OFF_WORDS);
+        }
+        $setup = TeamOversight_Program_Setup::get($key);
+
+        // A. On the normal reads.
+        $f = self::line_facts($item_id);
+        if (!is_array($f) || intval($f['customer']) !== $user_id) {
+            return self::answer(false, '', 'not_yours', self::NOT_YOURS_WORDS);
+        }
+        $existing = self::cancel_row_of($f);
+        if (is_array($existing) && !in_array((string) $existing['state'], array('refused', 'busy'), true)) {
+            return self::existing_cancel_answer($existing);
+        }
+        if (intval($f['variation_id']) !== $from) {
+            return self::answer(false, '', 'stale_from', self::STALE_WORDS);
+        }
+        $code = self::cancel_problem($key, $f, $setup, $user_id);
+        if ($code !== '') {
+            return self::answer(false, '', $code, self::problem_words($code, $setup, count($f['swaps']), 'cancel'));
+        }
+        self::fault('checked', 0);
+
+        // B. The claim.
+        $row = $f['row'];
+        list($change_id, $existing) = self::claim_cancel('cancel|' . $item_id, array(
+            'program' => $key,
+            'order_id' => intval($f['order_id']),
+            'order_item_id' => $item_id,
+            'user_id' => $user_id,
+            'from_variation' => $from,
+            'from_date' => (string) $row['date'],
+            'from_slot' => (string) $row['slot'],
+            'shown_cents' => $shown_cents,
+        ));
+        if ($change_id <= 0) {
+            return is_array($existing) ? self::existing_cancel_answer($existing) : self::answer(false, '', 'claim', self::UNDONE_WORDS);
+        }
+
+        // C. The order lock.
+        $order_id = intval($f['order_id']);
+        if (!self::order_lock($order_id, self::LOCK_WAIT_MEMBER)) {
+            self::set_state($change_id, 'claimed', 'busy', array('reason' => 'order_lock'));
+            return self::answer(false, 'busy', 'order_lock', self::ORDER_LOCK_WORDS, $change_id);
+        }
+        $result = null;
+        try {
+            $result = self::cancel_locked($key, $item_id, $from, $shown_cents, $user_id, $change_id, $setup);
+        } finally {
+            // I. The order lock given back.
+            self::order_unlock($order_id);
+        }
+        if (is_array($result) && in_array($result['state'], array('done', 'unrecorded'), true)) {
+            self::after_cancel($change_id, $result['state'] === 'done');
+        }
+        return $result;
+    }
+
+    /**
+     * Spec 4.8 D to H, the order lock held: everything read again, fresh;
+     * the line on `from` and every rule of 3.3 and 3.6 again (rule 12
+     * counting every row on the order but this one); E the figure against
+     * `shown`; F the row `refunding` with its amount and snap; G the refund
+     * through wc_create_refund(), marked by the guard; H the outcome
+     * (cancel_outcome() for anything but a refund record).
+     */
+    private static function cancel_locked($key, $item_id, $from, $shown, $user_id, $change_id, array $setup) {
+        $refuse = function ($code, $message) use ($change_id) {
+            self::set_state($change_id, 'claimed', 'refused', array('reason' => $code));
+            $row = self::row($change_id);
+            if (is_array($row)) {
+                self::log_row(self::LOG_TYPE, $row, 'cancel refused: ' . $code);
+            }
+            return self::answer(false, 'refused', $code, $message, $change_id);
+        };
+        // D. Fresh.
+        $f = self::line_facts($item_id, true);
+        if (!is_array($f) || intval($f['customer']) !== intval($user_id)) {
+            return $refuse('not_yours', self::NOT_YOURS_WORDS);
+        }
+        if (intval($f['variation_id']) !== intval($from)) {
+            return $refuse('stale_from', self::STALE_WORDS);
+        }
+        $code = self::source_problem($key, $f, $setup, $user_id, 'cancel', $change_id);
+        $money = null;
+        if ($code === '') {
+            $money = self::cancel_money($key, $f, $change_id);
+            $code = $money['code'];
+        }
+        if ($code !== '') {
+            return $refuse($code, self::problem_words($code, $setup, count($f['swaps']), 'cancel'));
+        }
+        // E. The amount against what the view showed.
+        $r = intval($money['r']);
+        if ($r !== intval($shown)) {
+            return $refuse('amount_changed', 'The refund for this session changed since you opened the page. It\'s now ' . self::money($r) . '. Check it and confirm again.');
+        }
+        // F. Refunding, with the amount and the snap; then the request runs to the end.
+        $order_id = intval($f['order_id']);
+        $order = $f['order'];
+        $item = $f['item'];
+        $snap = self::square_snapshot($order, $item);
+        if (self::set_state($change_id, 'claimed', 'refunding', array('amount_cents' => $r, 'step' => 'calling', 'snap' => wp_json_encode($snap))) !== 1) {
+            return self::answer(false, 'claimed', 'claimed', self::CLAIMED_WORDS, $change_id);
+        }
+        ignore_user_abort(true);
+        $split = self::gst_split($item, $r);
+        $tax = array();
+        foreach ($split['taxes'] as $rate => $cents) {
+            $tax[$rate] = wc_format_decimal($cents / 100, 2);
+        }
+        $session = $f['row'];
+        $session['end'] = TeamOversight_Program_Sessions::session_end($session);
+        $result = null;
+        $error = '';
+        $thrown = false;
+        // G. The refund.
+        try {
+            self::fault('calling', $change_id);
+            $result = wc_create_refund(array(
+                'order_id' => $order_id,
+                'amount' => wc_format_decimal($r / 100, 2),
+                'reason' => 'Member cancelled: ' . self::date_words((string) $session['date']) . ' (' . self::program_name($key) . ')',
+                'line_items' => array($item_id => array(
+                    'qty' => 1,
+                    'refund_total' => wc_format_decimal($split['total'] / 100, 2),
+                    'refund_tax' => $tax,
+                )),
+                'refund_payment' => $r > 0,
+                'restock_items' => true,
+                self::REFUND_ARG => $change_id,
+            ));
+        } catch (Throwable $e) {
+            $thrown = true;
+            $error = $e->getMessage();
+        }
+        // H. The result.
+        if ($result instanceof WC_Order_Refund && !$thrown) {
+            $fresh = self::fresh_order($order_id);
+            self::set_state($change_id, 'refunding', 'done', array('refund_id' => intval($result->get_id()),
+                'square_refund_id' => $r > 0 ? self::new_square_id($fresh, $snap, $r) : null, 'step' => ''));
+            self::cancel_note($fresh, $change_id, $item_id, $session, $r, $money['w']);
+            return self::answer(true, 'done', 'done', self::cancel_done_words((string) $session['date'], $r), $change_id);
+        }
+        if (is_wp_error($result)) {
+            $error = $result->get_error_message();
+        }
+        return self::cancel_outcome($change_id, $key, $item_id, $r, $snap, $error, $thrown, $session, $money['w']);
+    }
+
+    /**
+     * Spec 4.8 H, when wc_create_refund() gave no refund: read everything
+     * again, fresh, and compare with the snap. 1: this row's refund record
+     * survived (a PHP Error after it was saved): done (and the finish step)
+     * when its money is settled, else unknown. 2: no record, but a new
+     * Square refund id or the line restocked: unrecorded (Square refunded,
+     * or for $0.00 the place went back, and WooCommerce deleted its
+     * record). 3: otherwise nothing moved: classify_refund_error() (a throw
+     * caught here is unknown). Every outcome but done drops the account's
+     * calendar and writes an alert. Never retried.
+     */
+    private static function cancel_outcome($change_id, $key, $item_id, $r, array $snap, $error, $thrown, array $session, $w) {
+        $why = self::short_message($error !== '' ? $error : 'no answer');
+        $f = self::line_facts($item_id, true);
+        $order = is_array($f) ? $f['order'] : null;
+        $mine = ($order instanceof WC_Order) ? self::refund_of_row($order, $change_id) : null;
+        $row = self::row($change_id);
+        $uid = is_array($row) ? intval($row['user_id']) : 0;
+        if ($mine instanceof WC_Order_Refund) {
+            if ($mine->get_refunded_payment() || $r === 0) {
+                self::set_state($change_id, 'refunding', 'done', array('refund_id' => intval($mine->get_id()),
+                    'square_refund_id' => $r > 0 ? self::new_square_id($order, $snap, $r) : null, 'step' => '', 'reason' => $why));
+                $row = self::row($change_id);
+                if (is_array($row)) {
+                    self::finish_cancel($row, $mine, false);
+                    self::log_row(self::LOG_TYPE, $row, 'an error after the refund was recorded (' . $why . '); the site finished the cancel');
+                }
+                self::cancel_note(self::fresh_order(intval($order->get_id())), $change_id, $item_id, $session, $r, $w);
+                return self::answer(true, 'done', 'done', self::cancel_done_words((string) $session['date'], $r), $change_id);
+            }
+            self::set_state($change_id, 'refunding', 'unknown', array('refund_id' => intval($mine->get_id()), 'step' => '', 'reason' => $why));
+            self::drop_calendar($uid);
+            self::alert(is_array($row) ? $row : array('id' => $change_id), 'refund #' . intval($mine->get_id()) . ' for ' . self::money($r)
+                . ' was saved, then the request stopped before Square answered (' . $why . '). See Needs you on the To refund tab');
+            return self::answer(false, 'unknown', 'unknown', self::UNKNOWN_WORDS, $change_id);
+        }
+        $new = ($order instanceof WC_Order) ? self::new_square_refunds($order, $snap) : array();
+        $reduced = is_array($f) ? intval($f['reduced']) : intval($snap['rs']);
+        if (!empty($new) || $reduced < intval($snap['rs'])) {
+            $last = empty($new) ? null : end($new);
+            self::set_state($change_id, 'refunding', 'unrecorded', array('square_refund_id' => is_array($last) ? (string) $last['id'] : null, 'step' => '', 'reason' => $why));
+            self::drop_calendar($uid);
+            self::alert(is_array($row) ? $row : array('id' => $change_id), ($r > 0 ? 'Square refunded ' . self::money($r) : 'the $0.00 cancel restocked the place')
+                . ', then an error stopped the site recording it (' . $why . '): line #' . intval($item_id) . ' still reads booked. See Needs you on the To refund tab');
+            return self::answer(true, 'unrecorded', 'unrecorded', self::cancel_unrecorded_words((string) $session['date'], $r), $change_id);
+        }
+        $state = $thrown ? 'unknown' : self::classify_refund_error($error);
+        self::set_state($change_id, 'refunding', $state, array('step' => '', 'reason' => $why));
+        self::drop_calendar($uid);
+        self::alert(is_array($row) ? $row : array('id' => $change_id), ($state === 'failed' ? 'Square refused the refund' : 'the refund\'s result isn\'t known')
+            . ' (' . $why . '). See Needs you on the To refund tab');
+        return self::answer(false, $state, $state, $state === 'failed' ? self::FAILED_WORDS : self::UNKNOWN_WORDS, $change_id);
+    }
+
+    /** The newest Square refund id added since the snap whose amount is $cents (else the newest added), or null. */
+    private static function new_square_id($order, array $snap, $cents) {
+        $new = ($order instanceof WC_Order) ? self::new_square_refunds($order, $snap) : array();
+        $pick = null;
+        foreach ($new as $pair) {
+            if ($pair['cents'] === intval($cents) || $pick === null) {
+                $pick = (string) $pair['id'];
+            }
+        }
+        return $pick;
+    }
+
+    /** The order's refund carrying _murvc_change_id = this row, or null. */
+    private static function refund_of_row($order, $change_id) {
+        if (!($order instanceof WC_Order)) {
+            return null;
+        }
+        foreach ($order->get_refunds() as $refund) {
+            if ($refund instanceof WC_Order_Refund && intval($refund->get_meta(self::CHANGE_META, true)) === intval($change_id)) {
+                return $refund;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Spec 4.8 H: the private order note. "Member cancelled line #ITEM (Sun
+     * 24 Jan 2027, 5:00pm to 7:00pm) on the Book page before its deadline:
+     * $8.00 back by the withdrawal rule; 8 sessions kept at 10% off. Change
+     * #ID." Never a customer note, never a name.
+     */
+    private static function cancel_note($order, $change_id, $item_id, array $session, $r, $w) {
+        if (!($order instanceof WC_Order)) {
+            return;
+        }
+        $kept = is_array($w) ? intval($w['kept_count']) : 0;
+        $pct = is_array($w) ? intval($w['pct']) : 0;
+        $keep = $kept === 0 ? 'no sessions kept' : $kept . ' session' . ($kept === 1 ? '' : 's') . ' kept ' . ($pct > 0 ? 'at ' . $pct . '% off' : 'at full price');
+        try {
+            $order->add_order_note('Member cancelled line #' . intval($item_id) . ' (' . self::session_words($session) . ') on the Book page before its deadline: '
+                . self::money($r) . ' back by the withdrawal rule; ' . $keep . '. Change #' . intval($change_id) . '.', 0, false);
+        } catch (Throwable $e) {
+            return;
+        }
+    }
+
+    /**
+     * Spec 4.8 H, after the lock, for a cancel that went through: the
+     * request caches, the account's calendar, one program_changes line and
+     * (for done) the grant check. The refund already ran WooCommerce's
+     * woocommerce_order_refunded hooks (the analytics import, the membership
+     * flag and 2.1.2's follow). The Booking changed email comes with stage 4.
+     */
+    private static function after_cancel($change_id, $grant) {
+        $row = self::row($change_id);
+        if (!is_array($row)) {
+            return;
+        }
+        try {
+            TeamOversight_Program_Booking::flush_cache();
+            TeamOversight_Programs::flush_program_caches();
+            self::drop_calendar(intval($row['user_id']));
+        } catch (Throwable $e) {
+            self::alert($row, 'the caches after a cancel couldn\'t all be dropped: ' . self::short_message($e->getMessage()) . '. The cancel stands');
+        }
+        if ($row['state'] === 'done') {
+            self::log_row(self::LOG_TYPE, $row, 'cancelled ' . self::log_session($row['from_date'], $row['from_slot']) . ' by the member: '
+                . self::money(intval($row['amount_cents'])) . ' back' . (!empty($row['refund_id']) ? ' (refund #' . intval($row['refund_id']) . ')' : ''), ' ');
+        }
+        if ($grant) {
+            self::grant_check($change_id);
+        }
+    }
+
+    /** TeamOversight_Calendar::drop_cache() for an account, when the calendar is in this build. */
+    private static function drop_calendar($user_id) {
+        if (intval($user_id) > 0 && class_exists('TeamOversight_Calendar') && method_exists('TeamOversight_Calendar', 'drop_cache')) {
+            TeamOversight_Calendar::drop_cache(intval($user_id));
+        }
+    }
+
+    /**
+     * Spec 4.5: the cancel claim. INSERT IGNORE on cancel|ITEM; when no row
+     * goes in, a refused or busy row is taken over by one compare-and-set
+     * that rewrites every per-attempt column (shown_cents included). A
+     * cancel row in any other state is never taken over: a cancel is claimed
+     * once per line. Returns array(change id, null) or array(0, the row).
+     */
+    private static function claim_cancel($claim_key, array $c) {
+        global $wpdb;
+        $table = self::table();
+        $now = time();
+        $inserted = $wpdb->query($wpdb->prepare(
+            "INSERT IGNORE INTO {$table} (claim_key, kind, program, order_id, order_item_id, user_id, from_variation, from_date, from_slot,
+                shown_cents, state, step, reason, created_ts, updated_ts, claimed_ts)
+             VALUES (%s, 'cancel', %s, %d, %d, %d, %d, %s, %s, %d, 'claimed', '', '', %d, %d, %d)",
+            $claim_key, $c['program'], $c['order_id'], $c['order_item_id'], $c['user_id'], $c['from_variation'], $c['from_date'], $c['from_slot'],
+            $c['shown_cents'], $now, $now, $now
+        ));
+        if (intval($inserted) === 1) {
+            return array(intval($wpdb->insert_id), null);
+        }
+        $taken = $wpdb->query($wpdb->prepare(
+            "UPDATE {$table} SET state = 'claimed', claimed_ts = %d, updated_ts = %d, from_variation = %d, from_date = %s, from_slot = %s,
+                to_variation = NULL, to_date = NULL, to_slot = NULL, shown_cents = %d, amount_cents = NULL, step = '', snap = NULL, reason = '',
+                refund_id = NULL, square_refund_id = NULL, handled_by = NULL, handled_ts = NULL
+             WHERE claim_key = %s AND kind = 'cancel' AND state IN ('refused', 'busy')",
+            $now, $now, $c['from_variation'], $c['from_date'], $c['from_slot'], $c['shown_cents'], $claim_key
+        ));
+        $row = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$table} WHERE claim_key = %s", $claim_key), ARRAY_A);
+        if (intval($taken) === 1 && is_array($row)) {
+            return array(intval($row['id']), null);
+        }
+        return array(0, is_array($row) ? $row : null);
+    }
+
+    /**
+     * Spec 5.3, the finish step: what wc_create_refund() does after the
+     * Square call, for a refund that exists and whose money is settled.
+     * Every part is safe to run twice. 1: the restock through WooCommerce's
+     * own wc_restock_refunded_items() when the line has no restocked item
+     * yet and still holds its place. 2: the order set to WooCommerce's
+     * fully refunded status (its filter) when nothing is left to refund and
+     * it isn't Refunded. 3: Club Manager's own follow-ups of
+     * woocommerce_order_refunded (the refund's analytics import, the
+     * membership flag, the calendar, the caches) and, with $grant, the
+     * grant check. Never do_action('woocommerce_order_refunded') again.
+     * Returns array(restocked, status).
+     */
+    public static function finish_cancel(array $row, $refund, $grant = true) {
+        $order_id = intval($row['order_id']);
+        $item_id = intval($row['order_item_id']);
+        $refund_id = (is_object($refund) && method_exists($refund, 'get_id')) ? intval($refund->get_id()) : 0;
+        $out = array('restocked' => false, 'status' => false);
+        try {
+            $f = self::line_facts($item_id, true);
+            if (is_array($f) && function_exists('wc_restock_refunded_items')
+                && intval($f['item']->get_meta('_restock_refunded_items', true)) <= 0 && intval($f['item']->get_meta('_reduced_stock', true)) >= 1) {
+                wc_restock_refunded_items($f['order'], array($item_id => array('qty' => 1)));
+                $out['restocked'] = true;
+            }
+            $order = self::fresh_order($order_id);
+            if ($order instanceof WC_Order && self::cents($order->get_remaining_refund_amount()) <= 0 && !$order->has_status('refunded')) {
+                $status = apply_filters('woocommerce_order_fully_refunded_status', 'refunded', $order_id, $refund_id);
+                if ($status) {
+                    $order->update_status($status);
+                    $out['status'] = true;
+                }
+            }
+        } catch (Throwable $e) {
+            self::alert($row, 'the finish step of a cancel stopped: ' . self::short_message($e->getMessage()) . '. Check the line\'s stock and the order\'s status');
+        }
+        try {
+            if ($refund_id > 0) {
+                TeamOversight_Programs::queue_refund_import($order_id, $refund_id);
+            }
+            if (class_exists('TeamOversight_Memberships') && method_exists('TeamOversight_Memberships', 'flag_order_refund')) {
+                $memberships = new TeamOversight_Memberships();
+                $memberships->flag_order_refund($order_id, $refund_id);
+            }
+            self::drop_calendar(intval($row['user_id']));
+            TeamOversight_Program_Booking::flush_cache();
+            TeamOversight_Programs::flush_program_caches();
+        } catch (Throwable $e) {
+            self::alert($row, 'the follow-ups of a finished cancel stopped: ' . self::short_message($e->getMessage()));
+        }
+        if ($grant) {
+            self::grant_check(intval($row['id']));
+        }
+        return $out;
+    }
+
+    // ------------------------------------------------------------------
+    // The sweep (spec 5.3)
+    // ------------------------------------------------------------------
+
+    /** The five-minute tick's callback (WP-cron passes nothing). */
+    public static function sweep_tick() {
+        self::sweep();
+    }
+
+    /**
+     * Spec 5.3: settle the rows a stopped request left `claimed` or
+     * `refunding` for more than STUCK_SECONDS, under the sweep's own named
+     * lock (no wait) and each under its order lock (no wait: a busy order
+     * waits for the next tick), after a fresh read. A row of a program this
+     * site doesn't have is left alone. $only: these row ids only (the
+     * tests). Returns how many rows it settled.
+     */
+    public static function sweep(array $only = array()) {
+        global $wpdb;
+        if (!self::table_exists()) {
+            return 0;
+        }
+        $lock = self::SWEEP_LOCK_PREFIX . substr(md5((string) $wpdb->prefix), 0, 12);
+        $got = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 0)', $lock));
+        if ($got === null || (string) $got !== '1') {
+            return 0;
+        }
+        $settled = 0;
+        try {
+            $sql = 'SELECT * FROM ' . self::table() . " WHERE state IN ('claimed', 'refunding') AND claimed_ts < %d";
+            $only = array_values(array_filter(array_map('intval', $only)));
+            if (!empty($only)) {
+                $sql .= ' AND id IN (' . implode(',', $only) . ')';
+            }
+            $rows = $wpdb->get_results($wpdb->prepare($sql . ' ORDER BY id LIMIT %d', time() - self::STUCK_SECONDS, self::SWEEP_MAX), ARRAY_A);
+            foreach ((array) $rows as $row) {
+                try {
+                    if (self::sweep_row($row)) {
+                        $settled++;
+                    }
+                } catch (Throwable $e) {
+                    self::alert($row, 'the site\'s check of this change stopped: ' . self::short_message($e->getMessage()));
+                }
+            }
+        } finally {
+            $wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
+        }
+        return $settled;
+    }
+
+    /** One stuck row, under its order lock; true when it was settled. */
+    private static function sweep_row(array $row) {
+        $order_id = intval($row['order_id']);
+        if ($order_id <= 0 || !class_exists('TeamOversight_Programs') || !is_array(TeamOversight_Programs::get_program((string) $row['program']))) {
+            return false;
+        }
+        if (!self::order_lock($order_id, 0)) {
+            return false;
+        }
+        $after = '';
+        $id = intval($row['id']);
+        try {
+            $row = self::row($id);
+            if (!is_array($row) || !in_array((string) $row['state'], array('claimed', 'refunding'), true) || intval($row['claimed_ts']) >= time() - self::STUCK_SECONDS) {
+                return false;
+            }
+            if ((string) $row['kind'] === 'cancel' && $row['state'] === 'claimed') {
+                // Never reached the call (F sets refunding before it): the member may try again.
+                if (self::set_state($id, 'claimed', 'refused', array('reason' => 'stopped')) === 1) {
+                    self::log_row(self::LOG_TYPE, $row, 'cancel stopped before the refund; the site\'s check closed it (the member can try again)');
+                }
+            } elseif ((string) $row['kind'] === 'cancel') {
+                $after = self::sweep_refunding($row);
+            } elseif ((string) $row['kind'] === 'swap' && $row['state'] === 'claimed') {
+                $after = self::sweep_swap($row);
+            } else {
+                return false;
+            }
+        } finally {
+            self::order_unlock($order_id);
+        }
+        if ($after === 'swap_done') {
+            self::after_swap($id, intval($row['user_id']), $order_id);
+        } elseif ($after === 'cancel_done') {
+            self::grant_check($id);
+        }
+        return true;
+    }
+
+    /** Spec 5.3: a cancel left `refunding`. Returns 'cancel_done' when it became done (the grant check runs after the lock). */
+    private static function sweep_refunding(array $row) {
+        $id = intval($row['id']);
+        $amount = intval($row['amount_cents']);
+        $snap = self::read_snap($row['snap']);
+        $order = self::fresh_order(intval($row['order_id']));
+        $settle = function ($state, array $extra, $words) use ($id, $row) {
+            if (self::set_state($id, 'refunding', $state, array_merge(array('step' => ''), $extra)) === 1) {
+                self::drop_calendar(intval($row['user_id']));
+                $now = self::row($id);
+                self::alert(is_array($now) ? $now : $row, $words . '. See Needs you on the To refund tab');
+            }
+            return '';
+        };
+        if (!($order instanceof WC_Order)) {
+            return $settle('unknown', array('reason' => 'stopped: the order couldn\'t be read'), 'a cancel stopped part way and its order couldn\'t be read');
+        }
+        $mine = self::refund_of_row($order, $id);
+        if ($mine instanceof WC_Order_Refund) {
+            if ($mine->get_refunded_payment() || $amount === 0) {
+                if (self::set_state($id, 'refunding', 'done', array('refund_id' => intval($mine->get_id()),
+                    'square_refund_id' => ($amount > 0 && is_array($snap)) ? self::new_square_id($order, $snap, $amount) : null, 'step' => '', 'reason' => 'stopped')) !== 1) {
+                    return '';
+                }
+                $now = self::row($id);
+                self::finish_cancel(is_array($now) ? $now : $row, $mine, false);
+                self::log_row(self::LOG_TYPE, is_array($now) ? $now : $row, 'cancel stopped after the refund (refund #' . intval($mine->get_id()) . ', '
+                    . self::money($amount) . '); the site\'s check finished it');
+                return 'cancel_done';
+            }
+            return $settle('unknown', array('refund_id' => intval($mine->get_id()), 'reason' => 'stopped: no answer from Square'),
+                'refund #' . intval($mine->get_id()) . ' for ' . self::money($amount) . ' was saved, then the request stopped before Square answered');
+        }
+        if ($snap === null) {
+            return $settle('unknown', array('reason' => 'stopped: no snapshot'), 'a cancel stopped part way and the site can\'t tell what moved');
+        }
+        if ($amount > 0) {
+            $matching = array();
+            foreach (self::new_square_refunds($order, $snap) as $pair) {
+                if ($pair['cents'] === $amount) {
+                    $matching[] = (string) $pair['id'];
+                }
+            }
+            $explained = 0;
+            foreach ($order->get_refunds() as $refund) {
+                if (!($refund instanceof WC_Order_Refund) || !$refund->get_refunded_payment() || intval($refund->get_meta(self::CHANGE_META, true)) === $id) {
+                    continue;
+                }
+                $created = $refund->get_date_created() ? $refund->get_date_created()->getTimestamp() : 0;
+                if ($created >= intval($row['claimed_ts']) && self::cents($refund->get_amount()) === $amount) {
+                    $explained++;
+                }
+            }
+            if (count($matching) === 1 && $explained === 0) {
+                return $settle('unrecorded', array('square_refund_id' => $matching[0], 'reason' => 'stopped: Square refunded, no record'),
+                    'a cancel stopped part way: Square refunded ' . self::money($amount) . ' (Square refund id ' . $matching[0] . ') but the site has no record of it');
+            }
+            return $settle('unknown', array('reason' => 'stopped: ' . count($matching) . ' matching Square refunds, ' . $explained . ' explained'),
+                'a cancel stopped part way and the site can\'t tell whether Square refunded it');
+        }
+        $f = self::line_facts(intval($row['order_item_id']), true);
+        $later = false;
+        foreach ($order->get_refunds() as $refund) {
+            $created = ($refund instanceof WC_Order_Refund && $refund->get_date_created()) ? $refund->get_date_created()->getTimestamp() : 0;
+            if ($created < intval($row['claimed_ts'])) {
+                continue;
+            }
+            foreach ($refund->get_items('line_item') as $refunded_item) {
+                if (intval($refunded_item->get_meta('_refunded_item_id', true)) === intval($row['order_item_id'])) {
+                    $later = true;
+                }
+            }
+        }
+        if (is_array($f) && intval($f['reduced']) < intval($snap['rs']) && !$later) {
+            return $settle('unrecorded', array('reason' => 'stopped: restocked, no record'), 'a $0.00 cancel stopped part way: its place went back but the site has no record of it');
+        }
+        return $settle('unknown', array('reason' => 'stopped'), 'a $0.00 cancel stopped part way and the site can\'t tell what moved');
+    }
+
+    /** Spec 5.3: a swap left `claimed`. Returns 'swap_done' when its own _murvc_swaps entry is on the line. */
+    private static function sweep_swap(array $row) {
+        $id = intval($row['id']);
+        $f = self::line_facts(intval($row['order_item_id']), true);
+        $last = (is_array($f) && !empty($f['swaps'])) ? end($f['swaps']) : null;
+        if (is_array($last) && isset($last['change']) && intval($last['change']) === $id) {
+            return self::set_state($id, 'claimed', 'done', array('step' => '', 'reason' => 'stopped')) === 1 ? 'swap_done' : '';
+        }
+        if (is_array($f) && intval($f['variation_id']) === intval($row['from_variation']) && (string) $row['step'] === '') {
+            if (self::set_state($id, 'claimed', 'refused', array('reason' => 'stopped')) === 1) {
+                self::log_row(self::LOG_TYPE, $row, 'change stopped before it moved anything; the site\'s check closed it');
+            }
+            return '';
+        }
+        $step = (string) $row['step'] !== '' ? (string) $row['step'] : 'start';
+        if (self::set_state($id, 'claimed', 'unknown', array('reason' => 'stopped at ' . $step)) === 1) {
+            self::alert($row, 'a session change stopped part way (' . $step . '). Check places on ' . self::short_day((string) $row['from_date']) . ' and '
+                . self::short_day((string) $row['to_date']) . ' on the Sessions tab, then mark it handled');
+        }
+        return '';
+    }
+
+    // ------------------------------------------------------------------
+    // What the committee sees (spec 6)
+    // ------------------------------------------------------------------
+
+    /**
+     * Spec 6, Needs you: oldest first, one entry per line to show. Each:
+     * row, line ('outcome', 'topup' or 'settling') and case (failed,
+     * unknown_record (with refund), unknown_none, unrecorded, swap_unknown,
+     * topup, settling). Outcome lines: failed, unknown and unrecorded rows
+     * not handled; top-up lines: a cancel that went through on a session
+     * the club later cancelled, topup_ts NULL; Settling: claimed or
+     * refunding rows older than STUCK_SECONDS. The unknown case comes from
+     * a fresh read of the order.
+     */
+    public static function needs_you($key) {
+        global $wpdb;
+        $out = array();
+        if (!self::table_exists()) {
+            return $out;
+        }
+        $stuck = time() - self::STUCK_SECONDS;
+        $rows = $wpdb->get_results($wpdb->prepare('SELECT * FROM ' . self::table() . " WHERE program = %s AND (
+                (state IN ('failed', 'unknown', 'unrecorded') AND handled_ts IS NULL)
+                OR (state IN ('claimed', 'refunding') AND claimed_ts < %d)
+                OR (kind = 'cancel' AND state IN ('done', 'unrecorded') AND topup_ts IS NULL)
+            ) ORDER BY created_ts, id", (string) $key, $stuck), ARRAY_A);
+        foreach ((array) $rows as $row) {
+            $state = (string) $row['state'];
+            if ($state === 'claimed' || $state === 'refunding') {
+                if (intval($row['claimed_ts']) < $stuck) {
+                    $out[] = array('row' => $row, 'line' => 'settling', 'case' => 'settling', 'refund' => 0);
+                }
+                continue;
+            }
+            if (in_array($state, array('failed', 'unknown', 'unrecorded'), true) && self::is_open($row)) {
+                $case = $state;
+                $refund = 0;
+                if ($row['kind'] === 'swap') {
+                    $case = 'swap_unknown';
+                } elseif ($state === 'unknown') {
+                    $record = self::unknown_record($row);
+                    $case = $record > 0 ? 'unknown_record' : 'unknown_none';
+                    $refund = $record;
+                }
+                $out[] = array('row' => $row, 'line' => 'outcome', 'case' => $case, 'refund' => $refund);
+            }
+            if (self::went_through($row) && ($row['topup_ts'] === null || $row['topup_ts'] === '')
+                && (string) get_post_meta(intval($row['from_variation']), TeamOversight_Program_Sessions::META_STATE, true) === 'cancelled') {
+                $out[] = array('row' => $row, 'line' => 'topup', 'case' => 'topup', 'refund' => 0);
+            }
+        }
+        return $out;
+    }
+
+    /** An unknown cancel row's own refund record still without _refunded_payment (its id), from a fresh read; 0 when there is none. */
+    private static function unknown_record(array $row) {
+        $order = self::fresh_order(intval($row['order_id']));
+        $mine = ($order instanceof WC_Order) ? self::refund_of_row($order, intval($row['id'])) : null;
+        return ($mine instanceof WC_Order_Refund && !$mine->get_refunded_payment()) ? intval($mine->get_id()) : 0;
+    }
+
+    /**
+     * Spec 6, the restock words: the line's _reduced_stock against the
+     * row's snap (without a snap: whether the line still holds its place).
+     * True when the place is already back on sale.
+     */
+    private static function place_back(array $row) {
+        $f = self::line_facts(intval($row['order_item_id']), true);
+        $reduced = is_array($f) ? intval($f['reduced']) : 0;
+        $snap = self::read_snap($row['snap']);
+        return $snap !== null ? $reduced < intval($snap['rs']) : $reduced < 1;
+    }
+
+    /** Whether the row's line reads fully refunded now (the one refund rule). */
+    private static function line_refunded_now(array $row) {
+        $f = self::line_facts(intval($row['order_item_id']), true);
+        if (!is_array($f)) {
+            return false;
+        }
+        $paid = (float) $f['item']->get_total() + (float) $f['item']->get_total_tax();
+        return TeamOversight_Programs::refund_state(max(1, intval($f['qty'])), $paid, $f['refund']) === 'full';
+    }
+
+    /**
+     * Spec 6, Recent member changes: the program's rows of the last 60
+     * days, newest first, at most 200; refused and busy rows left out
+     * (nothing happened in them).
+     */
+    public static function recent($key, $days = self::RECENT_DAYS) {
+        global $wpdb;
+        if (!self::table_exists()) {
+            return array();
+        }
+        $rows = $wpdb->get_results($wpdb->prepare('SELECT * FROM ' . self::table() . " WHERE program = %s AND created_ts >= %d
+            AND state NOT IN ('refused', 'busy') ORDER BY created_ts DESC, id DESC LIMIT %d", (string) $key, time() - intval($days) * DAY_IN_SECONDS, self::RECENT_MAX), ARRAY_A);
+        return is_array($rows) ? $rows : array();
+    }
+
+    /** What happened and what to do for one Needs you entry (plain text). */
+    public static function needs_you_words(array $entry) {
+        $row = $entry['row'];
+        $item = '#' . intval($row['order_item_id']);
+        $amount = self::money(intval($row['amount_cents']));
+        $restock = function () use ($row) {
+            return self::place_back($row) ? 'restock not ticked: the place is already back on sale' : 'restock ticked: the place was never put back';
+        };
+        switch ($entry['case']) {
+            case 'settling':
+                return array(self::SETTLING_ROW_WORDS, '');
+            case 'failed':
+                return array('Square refused the refund: ' . rtrim((string) $row['reason'], '. ') . '. The booking stands.',
+                    'Refund it on the order screen if the club agrees, or tell the member it stands. Then mark this handled.');
+            case 'unknown_none':
+                return array('The refund\'s result isn\'t known. The booking stands on the site.',
+                    'Check this payment in Square\'s Dashboard. If Square shows a refund of ' . $amount . ' for this cancel, refund line ' . $item
+                    . ' on the order screen with "Refund manually" (not through Square): quantity 1, ' . $amount . ', ' . $restock() . '. Then press Square shows the refund. '
+                    . 'If Square shows no such refund, the booking stands: press Mark handled.');
+            case 'unknown_record':
+                $refund = '#' . intval($entry['refund']);
+                return array('The site saved refund ' . $refund . ' for ' . $amount . ', then stopped before Square answered. The line reads as refunded, but its place wasn\'t put back.',
+                    'Check this payment in Square\'s Dashboard. If Square shows a refund of ' . $amount . ' for this cancel, press Square shows the refund. '
+                    . 'If it doesn\'t, delete refund ' . $refund . ' on the order screen, then press Mark handled: the booking stands, so tell the member or refund it on the order screen.');
+            case 'unrecorded':
+                $back = self::place_back($row);
+                $what = intval($row['amount_cents']) > 0
+                    ? 'Square refunded ' . $amount . ' (Square refund id ' . (string) $row['square_refund_id'] . '), but the site couldn\'t finish: '
+                    : 'The member\'s $0.00 cancel restocked the place, but the site couldn\'t finish: ';
+                return array($what . 'WooCommerce deleted its refund record, so line ' . $item . ' still reads booked. '
+                    . ($back ? 'The place is already back on sale.' : 'Its place was never put back.'),
+                    'On the order screen, refund line ' . $item . ': quantity 1, ' . $amount . ', "Refund manually" (not through Square), '
+                    . ($back ? 'restock not ticked: the place is already back on sale' : 'restock ticked: the place was never put back') . '. Then mark this handled.');
+            case 'swap_unknown':
+                return array('A session change stopped part way (' . ((string) $row['step'] !== '' ? (string) $row['step'] : 'start') . ').',
+                    'Check places on ' . self::short_day((string) $row['from_date']) . ' and ' . self::short_day((string) $row['to_date']) . ' on the Sessions tab. Then mark this handled.');
+            case 'topup':
+                $item_obj = class_exists('WC_Order_Factory') ? WC_Order_Factory::get_order_item(intval($row['order_item_id'])) : null;
+                $paid = ($item_obj instanceof WC_Order_Item_Product) ? self::cents((float) $item_obj->get_total() + (float) $item_obj->get_total_tax()) : 0;
+                $first = ((string) $row['state'] === 'unrecorded' && self::is_open($row)) ? 'Record the refund first (the line above). ' : '';
+                return array('The member cancelled before the club did and got ' . $amount . ' back; the line paid ' . self::money($paid) . '.',
+                    $first . 'Top up the difference on the order screen if the club wants to. Then mark this handled.');
+        }
+        return array('', '');
+    }
+
+    /**
+     * Spec 6, Mark handled (administrators only): under the order lock
+     * (10 seconds) and after a fresh read, the refusals, then a
+     * compare-and-set of handled_by / handled_ts where handled_ts is NULL
+     * (on the top-up line, topup_by / topup_ts where topup_ts is NULL). The
+     * row's state never changes. One program_changes line; for an
+     * unrecorded row, the grant check after the lock. Returns array(ok,
+     * message).
+     */
+    public static function mark_handled($change_id, $line, $actor_id) {
+        $change_id = intval($change_id);
+        $actor_id = intval($actor_id);
+        $line = $line === 'topup' ? 'topup' : 'outcome';
+        if ($actor_id <= 0 || !user_can($actor_id, 'manage_options')) {
+            return array('ok' => false, 'message' => 'Only an administrator can mark a member\'s change handled.');
+        }
+        $row = self::row($change_id);
+        if (!is_array($row)) {
+            return array('ok' => false, 'message' => 'That change isn\'t in the journal.');
+        }
+        $order_id = intval($row['order_id']);
+        if (!self::order_lock($order_id, self::LOCK_WAIT_COMMITTEE)) {
+            return array('ok' => false, 'message' => 'Someone is changing this order right now. Try again in a minute.');
+        }
+        $grant = false;
+        try {
+            global $wpdb;
+            $row = self::row($change_id);
+            $now = time();
+            if ($line === 'topup') {
+                if (!self::went_through($row) || ($row['topup_ts'] !== null && $row['topup_ts'] !== '')) {
+                    return array('ok' => false, 'message' => 'That top-up line is already handled.');
+                }
+                $done = $wpdb->query($wpdb->prepare('UPDATE ' . self::table() . ' SET topup_by = %d, topup_ts = %d, updated_ts = %d WHERE id = %d AND topup_ts IS NULL',
+                    $actor_id, $now, $now, $change_id));
+                if (intval($done) !== 1) {
+                    return array('ok' => false, 'message' => 'That top-up line is already handled.');
+                }
+                self::log_row(self::LOG_TYPE, $row, 'top-up line marked handled by the committee');
+                return array('ok' => true, 'message' => 'Marked handled. The row stays as it was for Undo cancel and the emails.');
+            }
+            if (!self::is_open($row)) {
+                return array('ok' => false, 'message' => 'That change is already marked handled.');
+            }
+            $state = (string) $row['state'];
+            if ($state === 'claimed' || $state === 'refunding') {
+                return array('ok' => false, 'message' => 'That change is still settling. The site settles it on its next check.');
+            }
+            if (!in_array($state, array('failed', 'unknown', 'unrecorded'), true)) {
+                return array('ok' => false, 'message' => 'That change has nothing to handle.');
+            }
+            if ($state === 'unknown' && (string) $row['kind'] === 'cancel') {
+                $record = self::unknown_record($row);
+                if ($record > 0) {
+                    return array('ok' => false, 'message' => 'Delete refund #' . $record . ' on the order screen first, or press Square shows the refund.');
+                }
+            }
+            if ($state === 'unrecorded') {
+                if (!self::line_refunded_now($row)) {
+                    return array('ok' => false, 'message' => 'Refund line #' . intval($row['order_item_id']) . ' on the order screen first, with the steps above.');
+                }
+                $grant = true;
+            }
+            $done = $wpdb->query($wpdb->prepare('UPDATE ' . self::table() . ' SET handled_by = %d, handled_ts = %d, updated_ts = %d WHERE id = %d AND state = %s AND handled_ts IS NULL',
+                $actor_id, $now, $now, $change_id, $state));
+            if (intval($done) !== 1) {
+                $grant = false;
+                return array('ok' => false, 'message' => 'That change moved since the page was drawn. Reload the page.');
+            }
+            self::log_row(self::LOG_TYPE, $row, 'marked handled by the committee (it stays ' . $state . ')');
+        } finally {
+            self::order_unlock($order_id);
+        }
+        if ($grant) {
+            self::grant_check($change_id);
+        }
+        return array('ok' => true, 'message' => 'Marked handled.');
+    }
+
+    /**
+     * Spec 6, Square shows the refund (administrators only), for an unknown
+     * cancel row not handled. The case comes from a fresh read of the
+     * order, under the order lock: refund #REFUND carrying this row and no
+     * _refunded_payment (record) gets _refunded_payment and the finish
+     * step; with no such record (none) the line must read fully refunded
+     * through a later refund at quantity 1 for amount_cents within half a
+     * cent, never this row's own. Then the row is done with reason
+     * square_confirmed, handled_by and handled_ts, the grant check runs
+     * after the lock, and one program_changes line. $case: the case the
+     * button was drawn for ('' = any); another case now is refused.
+     */
+    public static function confirm_refund($change_id, $actor_id, $case = '') {
+        $change_id = intval($change_id);
+        $actor_id = intval($actor_id);
+        if ($actor_id <= 0 || !user_can($actor_id, 'manage_options')) {
+            return array('ok' => false, 'message' => 'Only an administrator can confirm a refund.');
+        }
+        $row = self::row($change_id);
+        if (!is_array($row)) {
+            return array('ok' => false, 'message' => 'That change isn\'t in the journal.');
+        }
+        $order_id = intval($row['order_id']);
+        if (!self::order_lock($order_id, self::LOCK_WAIT_COMMITTEE)) {
+            return array('ok' => false, 'message' => 'Someone is changing this order right now. Try again in a minute.');
+        }
+        $item_ref = '#' . intval($row['order_item_id']);
+        try {
+            $row = self::row($change_id);
+            if (!is_array($row) || (string) $row['kind'] !== 'cancel' || (string) $row['state'] !== 'unknown' || !self::is_open($row)) {
+                return array('ok' => false, 'message' => 'That change isn\'t waiting for a refund check.');
+            }
+            $order = self::fresh_order($order_id);
+            if (!($order instanceof WC_Order)) {
+                return array('ok' => false, 'message' => 'The order couldn\'t be read just now. Try again.');
+            }
+            $amount = intval($row['amount_cents']);
+            $mine = self::refund_of_row($order, $change_id);
+            $now_case = ($mine instanceof WC_Order_Refund && !$mine->get_refunded_payment()) ? 'record' : 'none';
+            if ($case !== '' && $case !== $now_case) {
+                return array('ok' => false, 'message' => 'This order changed since the page was drawn. Reload the To refund tab.');
+            }
+            $refund_id = 0;
+            if ($now_case === 'record') {
+                $mine->set_refunded_payment(true);
+                $mine->save();
+                $refund_id = intval($mine->get_id());
+            } else {
+                $found = null;
+                foreach ($order->get_refunds() as $refund) {
+                    if (!($refund instanceof WC_Order_Refund) || intval($refund->get_meta(self::CHANGE_META, true)) === $change_id) {
+                        continue;
+                    }
+                    $created = $refund->get_date_created() ? $refund->get_date_created()->getTimestamp() : 0;
+                    if ($created < intval($row['claimed_ts'])) {
+                        continue;
+                    }
+                    foreach ($refund->get_items('line_item') as $refunded_item) {
+                        if (intval($refunded_item->get_meta('_refunded_item_id', true)) !== intval($row['order_item_id'])) {
+                            continue;
+                        }
+                        $qty = -1 * (float) $refunded_item->get_quantity();
+                        $cents = -100 * ((float) $refunded_item->get_total() + (float) $refunded_item->get_total_tax());
+                        if (abs($qty - 1.0) < 0.0001 && abs($cents - $amount) <= 0.5) {
+                            $found = $refund;
+                        }
+                    }
+                }
+                if (!($found instanceof WC_Order_Refund) || !self::line_refunded_now($row)) {
+                    return array('ok' => false, 'message' => 'Refund line ' . $item_ref . ' on the order screen first, as above, then press this again.');
+                }
+                $refund_id = intval($found->get_id());
+            }
+            $now = time();
+            if (self::set_state($change_id, 'unknown', 'done', array('reason' => 'square_confirmed', 'refund_id' => $refund_id,
+                'handled_by' => $actor_id, 'handled_ts' => $now)) !== 1) {
+                return array('ok' => false, 'message' => 'That change moved since the page was drawn. Reload the page.');
+            }
+            $row = self::row($change_id);
+            if ($now_case === 'record' && is_array($row)) {
+                self::finish_cancel($row, $mine, false);
+            }
+            self::log_row(self::LOG_TYPE, is_array($row) ? $row : array('id' => $change_id), 'Square shows the refund of ' . self::money($amount)
+                . ' (refund #' . $refund_id . '): confirmed by the committee, the cancel is done');
+        } finally {
+            self::order_unlock($order_id);
+        }
+        self::grant_check($change_id);
+        return array('ok' => true, 'message' => 'Done: the cancel is recorded as refunded.');
+    }
+
+    /**
+     * The admin-posts of Mark handled (HANDLED_ACTION) and Square shows the
+     * refund (CONFIRM_ACTION): manage_options, the row's own nonce (ACTION
+     * + _ + id), then the writer; the notice kept for one redisplay and back
+     * to the program's To refund tab (Post/Redirect/Get). $post slashed.
+     * Returns array(ok, message, key).
+     */
+    public static function process_admin_post($what, array $post, $user_id) {
+        $what = $what === 'confirm' ? 'confirm' : 'handled';
+        $action = $what === 'confirm' ? self::CONFIRM_ACTION : self::HANDLED_ACTION;
+        $id = isset($post['change']) && is_scalar($post['change']) ? absint(wp_unslash((string) $post['change'])) : 0;
+        $nonce = isset($post['_wpnonce']) && is_scalar($post['_wpnonce']) ? sanitize_text_field(wp_unslash((string) $post['_wpnonce'])) : '';
+        $row = self::row($id);
+        $key = is_array($row) ? (string) $row['program'] : '';
+        if (!user_can(intval($user_id), 'manage_options')) {
+            return array('ok' => false, 'message' => 'Only an administrator can do that.', 'key' => $key);
+        }
+        if (!wp_verify_nonce($nonce, $action . '_' . $id)) {
+            return array('ok' => false, 'message' => 'This page has expired. Reload it and try again.', 'key' => $key);
+        }
+        $line = isset($post['line']) && is_scalar($post['line']) ? sanitize_key(wp_unslash((string) $post['line'])) : 'outcome';
+        $case = isset($post['case']) && is_scalar($post['case']) ? sanitize_key(wp_unslash((string) $post['case'])) : '';
+        $result = $what === 'confirm' ? self::confirm_refund($id, $user_id, $case) : self::mark_handled($id, $line, $user_id);
+        $result['key'] = $key;
+        return $result;
+    }
+
+    public static function handle_handled_post() {
+        self::handle_admin_post('handled');
+    }
+
+    public static function handle_confirm_post() {
+        self::handle_admin_post('confirm');
+    }
+
+    private static function handle_admin_post($what) {
+        if (!current_user_can('manage_options')) {
+            wp_die(esc_html('Only an administrator can do that.'), 403);
+        }
+        $user_id = get_current_user_id();
+        $result = self::process_admin_post($what, $_POST, $user_id);
+        set_transient(self::FLASH_PREFIX . $user_id, array('ok' => !empty($result['ok']), 'message' => (string) $result['message']), 300);
+        $key = sanitize_key((string) $result['key']);
+        $url = $key !== '' ? add_query_arg('tab', 'refund', admin_url('admin.php?page=club-programs-' . $key)) . '#murvc-needs-you' : admin_url();
+        wp_safe_redirect($url);
+        exit;
+    }
+
+    /**
+     * Spec 6: the To refund tab's two sections under the existing list:
+     * Needs you (with Mark handled and Square shows the refund) and Recent
+     * member changes. No member's name: the order link leads to it.
+     * Administrators only.
+     */
+    public static function render_refund_sections($key) {
+        if (!current_user_can('manage_options') || !self::table_exists()) {
+            return '';
+        }
+        $key = (string) $key;
+        $out = '';
+        $uid = get_current_user_id();
+        $flash = get_transient(self::FLASH_PREFIX . $uid);
+        if (is_array($flash) && isset($flash['message'])) {
+            delete_transient(self::FLASH_PREFIX . $uid);
+            $out .= '<div class="notice ' . (!empty($flash['ok']) ? 'notice-success' : 'notice-error') . ' inline"><p>' . esc_html((string) $flash['message']) . '</p></div>';
+        }
+        $order_link = function ($order_id) {
+            $order = function_exists('wc_get_order') ? wc_get_order(intval($order_id)) : null;
+            return $order ? '<a href="' . esc_url($order->get_edit_order_url()) . '">#' . intval($order_id) . '</a>' : '#' . intval($order_id);
+        };
+        $when = function ($ts) {
+            return intval($ts) > 0 ? wp_date('j M Y, g:ia', intval($ts)) : '';
+        };
+        $button = function ($action, array $row, $label, array $fields) {
+            $html = '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" style="display:inline-block;margin:0 4px 4px 0;">'
+                . '<input type="hidden" name="action" value="' . esc_attr($action) . '">'
+                . '<input type="hidden" name="change" value="' . intval($row['id']) . '">'
+                . wp_nonce_field($action . '_' . intval($row['id']), '_wpnonce', false, false);
+            foreach ($fields as $name => $value) {
+                $html .= '<input type="hidden" name="' . esc_attr($name) . '" value="' . esc_attr($value) . '">';
+            }
+            return $html . '<button type="submit" class="button">' . esc_html($label) . '</button></form>';
+        };
+
+        $entries = self::needs_you($key);
+        $out .= '<h3 id="murvc-needs-you">Needs you' . (!empty($entries) ? ' (' . count($entries) . ')' : '') . '</h3>';
+        if (empty($entries)) {
+            $out .= '<p>Nothing from members\' changes needs you.</p>';
+        } else {
+            $out .= '<table class="murvc-st murvc-needs-you"><thead><tr><th>When</th><th>Order</th><th>Line</th><th>Session</th><th>Amount</th><th>Square refund id</th>'
+                . '<th>What happened</th><th>What to do</th><th></th></tr></thead><tbody>';
+            foreach ($entries as $entry) {
+                $row = $entry['row'];
+                list($what, $todo) = self::needs_you_words($entry);
+                $session = self::log_session((string) $row['from_date'], (string) $row['from_slot'])
+                    . ((string) $row['kind'] === 'swap' ? ' to ' . self::log_session((string) $row['to_date'], (string) $row['to_slot']) : '');
+                $buttons = '';
+                if ($entry['case'] === 'unknown_record' || $entry['case'] === 'unknown_none') {
+                    $buttons .= $button(self::CONFIRM_ACTION, $row, 'Square shows the refund', array('case' => $entry['case'] === 'unknown_record' ? 'record' : 'none'));
+                }
+                if ($entry['case'] !== 'settling') {
+                    $buttons .= $button(self::HANDLED_ACTION, $row, 'Mark handled', array('line' => $entry['line'] === 'topup' ? 'topup' : 'outcome'));
+                }
+                $out .= '<tr data-change="' . intval($row['id']) . '" data-line="' . esc_attr($entry['line']) . '" data-case="' . esc_attr($entry['case']) . '">'
+                    . '<td>' . esc_html($when($row['created_ts'])) . '</td><td>' . $order_link($row['order_id']) . '</td>'
+                    . '<td>#' . intval($row['order_item_id']) . '</td><td>' . esc_html($session) . '</td>'
+                    . '<td>' . ($row['amount_cents'] !== null && $row['amount_cents'] !== '' ? esc_html(self::money(intval($row['amount_cents']))) : '') . '</td>'
+                    . '<td>' . esc_html((string) $row['square_refund_id']) . '</td><td>' . esc_html($what) . '</td><td>' . esc_html($todo) . '</td><td>' . $buttons . '</td></tr>';
+            }
+            $out .= '</tbody></table>';
+        }
+
+        $recent = self::recent($key);
+        $out .= '<h3 id="murvc-recent-changes">Recent member changes</h3>'
+            . '<p>The last ' . self::RECENT_DAYS . ' days, newest first. Match each Square refund id against Square\'s Dashboard.</p>';
+        if (empty($recent)) {
+            return $out . '<p>No member changes in that time.</p>';
+        }
+        $out .= '<table class="murvc-st murvc-recent-changes"><thead><tr><th>When</th><th>Kind</th><th>Order</th><th>Line</th><th>From &rarr; To</th><th>Amount</th>'
+            . '<th>State</th><th>Square refund id</th></tr></thead><tbody>';
+        foreach ($recent as $row) {
+            $is_swap = (string) $row['kind'] === 'swap';
+            $path = self::log_session((string) $row['from_date'], (string) $row['from_slot']) . ($is_swap ? ' → ' . self::log_session((string) $row['to_date'], (string) $row['to_slot']) : ' → cancelled');
+            $state = (string) $row['state'] . (!self::is_open($row) ? ', handled ' . wp_date('j M Y', intval($row['handled_ts'])) : '');
+            $out .= '<tr data-change="' . intval($row['id']) . '"><td>' . esc_html($when($row['created_ts'])) . '</td><td>' . ($is_swap ? 'Change' : 'Cancel') . '</td>'
+                . '<td>' . $order_link($row['order_id']) . '</td><td>#' . intval($row['order_item_id']) . '</td><td>' . esc_html($path) . '</td>'
+                . '<td>' . (!$is_swap && $row['amount_cents'] !== null && $row['amount_cents'] !== '' ? esc_html(self::money(intval($row['amount_cents']))) : '') . '</td>'
+                . '<td>' . esc_html($state) . '</td><td>' . esc_html((string) $row['square_refund_id']) . '</td></tr>';
+        }
+        return $out . '</tbody></table>';
+    }
+
+    // ------------------------------------------------------------------
     // Hooks
     // ------------------------------------------------------------------
 
@@ -1263,6 +2813,10 @@ class TeamOversight_Program_Changes {
         add_filter('woocommerce_email_enabled_customer_refunded_order', array(__CLASS__, 'refund_email_enabled'), 10, 3);
         add_action('woocommerce_before_save_order_item', array(__CLASS__, 'relabel_item'), 10, 1);
         add_action('shutdown', array(__CLASS__, 'release_all'), 0);
+        // Stage 3: the sweep on the program emails' five-minute tick, and the committee's two buttons.
+        add_action(class_exists('TeamOversight_Program_Emails') ? TeamOversight_Program_Emails::TICK_HOOK : 'murvc_program_mail_tick', array(__CLASS__, 'sweep_tick'), 20, 0);
+        add_action('admin_post_' . self::HANDLED_ACTION, array(__CLASS__, 'handle_handled_post'));
+        add_action('admin_post_' . self::CONFIRM_ACTION, array(__CLASS__, 'handle_confirm_post'));
     }
 
     // ------------------------------------------------------------------

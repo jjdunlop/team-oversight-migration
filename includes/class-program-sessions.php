@@ -712,12 +712,20 @@ class TeamOversight_Program_Sessions {
     /**
      * Design 5.3, B22: per variation, booked (places on paid lines after
      * refunds), awaiting (places on pending and on-hold orders) and
-     * any_refund (a refund on any of its lines, any order status: Undo
-     * cancel's test). One query plus one refund query.
+     * any_refund (a refund on any of its lines, any order status). One
+     * query plus one refund query. 2.2.0 (spec 4.17): also refunded_lines
+     * (lines with any refund row) and member_refund (lines whose refund
+     * rows are exactly one member cancel: a cancel row that went through,
+     * handled or not, the line's refunded quantity 1 and its refunded money
+     * the row's amount_cents within half a cent; one more journal query).
+     * Undo cancel refuses when refunded_lines > member_refund.
      */
     public static function line_counts($product_id) {
         $lines = self::session_lines($product_id);
-        $refunds = TeamOversight_Programs::refunds_for_items(wp_list_pluck($lines, 'order_item_id'));
+        $item_ids = wp_list_pluck($lines, 'order_item_id');
+        $refunds = TeamOversight_Programs::refunds_for_items($item_ids);
+        $members = (!empty($refunds) && class_exists('TeamOversight_Program_Changes') && method_exists('TeamOversight_Program_Changes', 'member_cancelled_items'))
+            ? TeamOversight_Program_Changes::member_cancelled_items(array_keys($refunds)) : array();
         $counts = array();
         foreach ($lines as $line) {
             $vid = intval($line->variation_id);
@@ -725,13 +733,19 @@ class TeamOversight_Program_Sessions {
                 continue;
             }
             if (!isset($counts[$vid])) {
-                $counts[$vid] = array('booked' => 0, 'awaiting' => 0, 'any_refund' => false);
+                $counts[$vid] = array('booked' => 0, 'awaiting' => 0, 'any_refund' => false, 'refunded_lines' => 0, 'member_refund' => 0);
             }
             $item_id = intval($line->order_item_id);
             $qty = max(1, intval($line->qty));
             $refund = isset($refunds[$item_id]) ? $refunds[$item_id] : null;
             if ($refund !== null) {
                 $counts[$vid]['any_refund'] = true;
+                $counts[$vid]['refunded_lines']++;
+                $member = isset($members[$item_id]) ? $members[$item_id] : null;
+                if (is_array($member) && $member['amount_cents'] !== null && $member['amount_cents'] !== ''
+                    && abs((float) $refund['qty'] - 1.0) < 0.0001 && abs((float) $refund['amount'] * 100 - intval($member['amount_cents'])) <= 0.5) {
+                    $counts[$vid]['member_refund']++;
+                }
             }
             if (in_array($line->status, array('wc-processing', 'wc-completed'), true)) {
                 $state = TeamOversight_Programs::refund_state($qty, (float) $line->line_total + (float) $line->line_tax, $refund);
@@ -1717,8 +1731,10 @@ class TeamOversight_Program_Sessions {
             if ($row['state'] !== 'cancelled') {
                 return array('ok' => false, 'message' => 'That session isn\'t cancelled.');
             }
+            // 2.2.0 (spec 4.17): a member's own cancel before the club's never blocks Undo; any other refund does.
             $counts = self::line_counts($parent);
-            if (!empty($counts[$row['id']]['any_refund'])) {
+            $c = isset($counts[$row['id']]) ? $counts[$row['id']] : null;
+            if (is_array($c) && intval($c['refunded_lines']) > intval($c['member_refund'])) {
                 return array('ok' => false, 'message' => 'A refund has been made on this session, so the cancel can\'t be undone.');
             }
             $variation = self::fresh_variation($row['id']);
@@ -3649,6 +3665,10 @@ class TeamOversight_Program_Sessions {
             });
             $lines = self::session_lines($pid, array_keys($cancelled), array('wc-processing', 'wc-completed'));
             $refunds = TeamOversight_Programs::refunds_for_items(wp_list_pluck($lines, 'order_item_id'));
+            // 2.2.0 (spec 6): a line Square may already have refunded for a member's cancel (an unrecorded or
+            // unknown cancel row not handled) is marked, has no figure and is left out of the count.
+            $maybe = (class_exists('TeamOversight_Program_Changes') && method_exists('TeamOversight_Program_Changes', 'unsettled_square_items'))
+                ? TeamOversight_Program_Changes::unsettled_square_items(wp_list_pluck($lines, 'order_item_id')) : array();
             $by_session = array();
             foreach ($lines as $line) {
                 $item_id = intval($line->order_item_id);
@@ -3663,7 +3683,11 @@ class TeamOversight_Program_Sessions {
                 $vid = intval($line->variation_id);
                 $oid = intval($line->order_id);
                 if (!isset($by_session[$vid][$oid])) {
-                    $by_session[$vid][$oid] = array('lines' => 0, 'due' => 0.0, 'part' => 0.0);
+                    $by_session[$vid][$oid] = array('lines' => 0, 'due' => 0.0, 'part' => 0.0, 'marked' => array());
+                }
+                if (isset($maybe[$item_id])) {
+                    $by_session[$vid][$oid]['marked'][] = $item_id;
+                    continue;
                 }
                 $by_session[$vid][$oid]['lines']++;
                 $by_session[$vid][$oid]['due'] += max(0.0, $total - $refunded);
@@ -3691,13 +3715,21 @@ class TeamOversight_Program_Sessions {
                     if ($summary['unlinked'] >= 0.005) {
                         $notes[] = 'This order also has $' . number_format($summary['unlinked'], 2) . ' refunded that is not tied to a session';
                     }
-                    $out .= '<tr><td>' . $link . '</td><td>' . intval($facts['lines']) . '</td><td>$' . esc_html(number_format($facts['due'], 2)) . '</td><td>' . esc_html(implode('. ', $notes)) . '</td></tr>';
+                    foreach ($facts['marked'] as $marked_id) {
+                        $notes[] = 'Line #' . intval($marked_id) . ': ' . TeamOversight_Program_Changes::MAY_REFUNDED_WORDS;
+                    }
+                    $due = intval($facts['lines']) > 0 ? '$' . number_format($facts['due'], 2) : '-';
+                    $out .= '<tr data-order="' . intval($oid) . '"><td>' . $link . '</td><td>' . intval($facts['lines']) . '</td><td>' . esc_html($due) . '</td><td>' . esc_html(implode('. ', $notes)) . '</td></tr>';
                 }
                 $out .= '</tbody></table>';
             }
         }
         if (!$any) {
             $out .= '<p>No cancelled sessions.</p>';
+        }
+        // 2.2.0 (spec 6): Needs you and Recent member changes, under the list.
+        if (class_exists('TeamOversight_Program_Changes') && method_exists('TeamOversight_Program_Changes', 'render_refund_sections')) {
+            $out .= TeamOversight_Program_Changes::render_refund_sections($key);
         }
         return $out . '</div>';
     }
