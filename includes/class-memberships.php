@@ -860,6 +860,29 @@ class TeamOversight_Memberships {
     }
 
     /**
+     * 2.1.2 check: order_item_id => array(start_date, end_date) of every
+     * grant with an order line that follows its bookings and still runs
+     * (ends today or later, not before its start). Read only, one query.
+     * The Social League's hourly retry uses it, so the league never names
+     * this table. Empty before the 2.1.2 upgrade.
+     */
+    public static function running_followed_items() {
+        global $wpdb;
+        if (!self::has_follow_columns()) {
+            return array();
+        }
+        $rows = $wpdb->get_results($wpdb->prepare("
+            SELECT order_item_id, start_date, end_date FROM {$wpdb->prefix}team_memberships
+            WHERE follow_start IS NOT NULL AND follow_end IS NOT NULL AND end_date >= %s AND end_date >= start_date AND order_item_id > 0
+        ", current_time('Y-m-d')));
+        $out = array();
+        foreach ((array) $rows as $row) {
+            $out[intval($row->order_item_id)] = array((string) $row->start_date, (string) $row->end_date);
+        }
+        return $out;
+    }
+
+    /**
      * The grant an order line made (the Social League's regos find their
      * club grant by it), read only: id, user_id, tier, start_date,
      * end_date, order_id, order_item_id, product_id, follow_start and
