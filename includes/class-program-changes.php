@@ -39,6 +39,13 @@
  * wc_update_product_stock(); the order lock first, then the product's
  * session lock; the grant only through grant_check().
  *
+ * Stage 3 (Cancel) adds cancel_line(), the only way a member's refund is
+ * made, the sweep and the To refund tab's Needs you. Stage 4 (emails):
+ * every writer that makes a change done queues the Booking changed email
+ * (queue_changed_mail(), TeamOversight_Program_Emails::queue_changed(),
+ * one outbox row a change), and member_cancelled_items() feeds the Session
+ * cancelled email's skip. No email ever carries a money figure.
+ *
  * No name or email is ever written to the journal, a log line or a refund
  * reason: order, line, change and session numbers and dates only.
  */
@@ -1157,9 +1164,10 @@ class TeamOversight_Program_Changes {
     /**
      * Spec 4.7 M, after the locks: the request caches, the account's
      * calendar (no status change happens, so order_changed() doesn't fire),
-     * the analytics row moved at shutdown, one program_changes line and the
-     * grant check. The Booking changed email (the outbox's `changed` kind)
-     * comes with stage 4. Nothing here undoes the change.
+     * the analytics row moved at shutdown, the Booking changed email's
+     * outbox row (spec 4.11, when the program's email is on), one
+     * program_changes line and the grant check. Nothing here undoes the
+     * change.
      */
     private static function after_swap($change_id, $customer_id, $order_id) {
         $row = self::row($change_id);
@@ -1173,6 +1181,7 @@ class TeamOversight_Program_Changes {
         } catch (Throwable $e) {
             self::alert(is_array($row) ? $row : array('id' => $change_id), 'the caches after a change couldn\'t all be dropped: ' . self::short_message($e->getMessage()) . '. The change stands');
         }
+        self::queue_changed_mail($change_id);
         if (is_array($row)) {
             self::log_row(self::LOG_TYPE, $row, 'moved from ' . self::log_session($row['from_date'], $row['from_slot']) . ' to '
                 . self::log_session($row['to_date'], $row['to_slot']) . ' by the ' . (self::row_actor($row) === 'committee' ? 'committee' : 'member'), ' ');
@@ -2041,7 +2050,9 @@ class TeamOversight_Program_Changes {
      * request caches, the account's calendar, one program_changes line and
      * (for done) the grant check. The refund already ran WooCommerce's
      * woocommerce_order_refunded hooks (the analytics import, the membership
-     * flag and 2.1.2's follow). The Booking changed email comes with stage 4.
+     * flag and 2.1.2's follow). For done, the Booking changed email's outbox
+     * row too (spec 4.11; an unrecorded cancel gets none, as judge() would
+     * skip it as not_done).
      */
     private static function after_cancel($change_id, $grant) {
         $row = self::row($change_id);
@@ -2056,11 +2067,25 @@ class TeamOversight_Program_Changes {
             self::alert($row, 'the caches after a cancel couldn\'t all be dropped: ' . self::short_message($e->getMessage()) . '. The cancel stands');
         }
         if ($row['state'] === 'done') {
+            self::queue_changed_mail($change_id);
             self::log_row(self::LOG_TYPE, $row, 'cancelled ' . self::log_session($row['from_date'], $row['from_slot']) . ' by the member: '
                 . self::money(intval($row['amount_cents'])) . ' back' . (!empty($row['refund_id']) ? ' (refund #' . intval($row['refund_id']) . ')' : ''), ' ');
         }
         if ($grant) {
             self::grant_check($change_id);
+        }
+    }
+
+    /**
+     * Spec 4.11: the Booking changed email's outbox row for a change that is
+     * done. TeamOversight_Program_Emails::queue_changed() checks the row,
+     * the program's switch and its since, never throws, and its dedupe key
+     * (changed|CHANGEID) keeps every writer that finishes a change to one
+     * row; a build without it queues nothing.
+     */
+    private static function queue_changed_mail($change_id) {
+        if (intval($change_id) > 0 && class_exists('TeamOversight_Program_Emails') && method_exists('TeamOversight_Program_Emails', 'queue_changed')) {
+            TeamOversight_Program_Emails::queue_changed(intval($change_id));
         }
     }
 
@@ -2115,8 +2140,10 @@ class TeamOversight_Program_Changes {
      * fully refunded status (its filter) when nothing is left to refund and
      * it isn't Refunded. 3: Club Manager's own follow-ups of
      * woocommerce_order_refunded (the refund's analytics import, the
-     * membership flag, the calendar, the caches) and, with $grant, the
-     * grant check. Never do_action('woocommerce_order_refunded') again.
+     * membership flag, the calendar, the caches), the Booking changed
+     * email's outbox row (spec 4.11; the dedupe key keeps it to one row a
+     * change) and, with $grant, the grant check. Never
+     * do_action('woocommerce_order_refunded') again.
      * Returns array(restocked, status).
      */
     public static function finish_cancel(array $row, $refund, $grant = true) {
@@ -2156,6 +2183,7 @@ class TeamOversight_Program_Changes {
         } catch (Throwable $e) {
             self::alert($row, 'the follow-ups of a finished cancel stopped: ' . self::short_message($e->getMessage()));
         }
+        self::queue_changed_mail(intval($row['id']));
         if ($grant) {
             self::grant_check(intval($row['id']));
         }
@@ -2662,6 +2690,8 @@ class TeamOversight_Program_Changes {
         } finally {
             self::order_unlock($order_id);
         }
+        // Spec 4.11: the cancel is done now, in both cases (finish_cancel() queued it for a record already).
+        self::queue_changed_mail($change_id);
         self::grant_check($change_id);
         return array('ok' => true, 'message' => 'Done: the cancel is recorded as refunded.');
     }

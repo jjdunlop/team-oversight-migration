@@ -77,11 +77,11 @@ class TeamOversight_Email {
      * A block token on a line of its own: {fees}, {details}, {button} or
      * {button:Label}, and (1.76.0, the offer emails) {offer}, {terms},
      * {next_steps} and {extras} (the one extra training / extra games line),
-     * and (2.1.0, the Club Programs emails) {sessions}. Spaces inside the
-     * braces and any case are allowed. An email that has no block for a
-     * token drops it, as it always has.
+     * and (2.1.0, the Club Programs emails) {sessions}, and (2.2.0, Booking
+     * changed) {changes}. Spaces inside the braces and any case are allowed.
+     * An email that has no block for a token drops it, as it always has.
      */
-    const TOKEN_PATTERN = '/^\{\s*(fees|details|button|offer|terms|next_steps|extras|sessions)\s*(?::\s*([^{}\r\n]{1,60}?)\s*)?\}$/i';
+    const TOKEN_PATTERN = '/^\{\s*(fees|details|button|offer|terms|next_steps|extras|sessions|changes)\s*(?::\s*([^{}\r\n]{1,60}?)\s*)?\}$/i';
 
     /**
      * 1.97.1 (club mailouts): a button with its own link, on a line of its
@@ -1062,7 +1062,7 @@ class TeamOversight_Email {
         }
         if (class_exists('TeamOversight_Program_Emails') && method_exists('TeamOversight_Program_Emails', 'programs')
             && method_exists('TeamOversight_Program_Emails', 'get_events') && method_exists('TeamOversight_Program_Emails', 'settings')) {
-            // 2.1.0: the Club Programs booking emails, four for each program with a dated product; each is
+            // 2.1.0: the Club Programs booking emails, five for each program with a dated product (2.2.0 added Booking changed); each is
             // switched and worded on its program's Emails tab.
             $program_events = TeamOversight_Program_Emails::get_events();
             foreach (TeamOversight_Program_Emails::programs() as $program_key => $program_name) {

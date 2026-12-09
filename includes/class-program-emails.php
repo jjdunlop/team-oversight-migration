@@ -6,7 +6,10 @@ if (!defined('ABSPATH')) {
 
 /**
  * The Club Programs booking emails (2.1.0, spec 2.4 to 2.6): You're booked,
- * Session cancelled, the day-before reminder and Venue changed.
+ * Session cancelled, the day-before reminder and Venue changed; 2.2.0 adds
+ * Booking changed (a member's own change or cancel on the Book page, never
+ * with a money figure) and the Session cancelled skip for a member who had
+ * already cancelled their own place.
  *
  * Every email to a member goes through the outbox table (one row per email
  * to one account; INSERT IGNORE on dedupe_key is the claim), queued by the
@@ -36,7 +39,8 @@ class TeamOversight_Program_Emails {
     const SCHEDULE_SECONDS = 300;
     /** The tick's named lock: this prefix + md5 of the table prefix. */
     const LOCK_PREFIX = 'murvc_program_mail_';
-    const KINDS = array('booked', 'cancelled', 'reminder', 'venue');
+    /** 2.2.0: changed (Booking changed), one row per member change (changed|CHANGEID). */
+    const KINDS = array('booked', 'cancelled', 'reminder', 'venue', 'changed');
 
     /** Spec 2.6.3 and 2.6.6: when a row is due, how often it is tried, how long a claim may last. */
     const BOOKED_DELAY = 180;
@@ -62,6 +66,10 @@ class TeamOversight_Program_Emails {
     const REMINDER_AT = '17:00';
     /** {sessions}: at most this many lines; upcoming() is read this many days ahead. */
     const SESSIONS_MAX = 60;
+    /** 2.2.0: {changes}: at most this many changes in one Booking changed email (the rest go in the next). */
+    const CHANGES_MAX = 60;
+    /** 2.2.0: {sessions} in Booking changed when nothing is booked from today on. */
+    const CHANGED_NONE_WORDS = 'None booked from today on.';
     const AHEAD_DAYS = 730;
     const RECENT_MAX = 50;
 
@@ -103,6 +111,9 @@ class TeamOversight_Program_Emails {
         'send_failed' => 'The mail system refused it',
         'error' => 'Something went wrong building it',
         'stuck' => 'Stopped part way through sending',
+        // 2.2.0: Booking changed whose change row isn't done; Session cancelled to a member who cancelled it first.
+        'not_done' => 'The change didn\'t finish',
+        'member_cancelled' => 'They had already cancelled it themselves',
     );
 
     private static $registered = false;
@@ -230,11 +241,11 @@ class TeamOversight_Program_Emails {
     }
 
     // ------------------------------------------------------------------
-    // The four emails and their settings
+    // The emails and their settings
     // ------------------------------------------------------------------
 
     /**
-     * The four emails' built-in wording and facts (spec 2.5), kind =>
+     * The emails' built-in wording and facts (spec 2.5; 2.2.0 adds changed), kind =>
      * label, when, who (the catalogue), subject, heading, preheader, body,
      * placeholders and blocks (what check_text() accepts).
      * TeamOversight_Program_Setup::builtin_wording() reads subject, heading
@@ -304,11 +315,29 @@ class TeamOversight_Program_Emails {
                 'placeholders' => array('{first_name}', '{program}'),
                 'blocks' => array('sessions', 'details', 'button'),
             ),
+            // 2.2.0 (spec 4.11): a member's own change or cancel. Never a money figure: copies go to the
+            // account's extra addresses, which receipts don't.
+            'changed' => array(
+                'label' => 'Booking changed',
+                'when' => '3 minutes after a member changes or cancels a session on the Book page. Changes made within those minutes send one email.',
+                'who' => 'The member who made the change' . $copies,
+                'subject' => 'Booking changed: {program}',
+                'heading' => 'Your booking changed',
+                'preheader' => 'Changes to your {program} bookings.',
+                'body' => "Hi {first_name},\n\n"
+                    . "These changes were made to your {program} bookings on the Book page:\n"
+                    . "{changes}\n\n"
+                    . "Your sessions now:\n"
+                    . "{sessions}\n\n"
+                    . "{button:Your bookings}",
+                'placeholders' => array('{first_name}', '{program}'),
+                'blocks' => array('changes', 'sessions', 'button'),
+            ),
         );
     }
 
     /**
-     * One program's four emails as they are used: kind => on, since,
+     * One program's emails as they are used: kind => on, since,
      * subject, heading, body (the stored wording, else the built-in) and
      * customised (any of the three stored). Read from the setup only.
      */
@@ -717,6 +746,74 @@ class TeamOversight_Program_Emails {
         return $queued;
     }
 
+    /**
+     * 2.2.0 (spec 4.11): the Booking changed row of one member change, once
+     * it is done. One row changed|CHANGEID (stamp = the change id), the
+     * change's account and program, due in 3 minutes, only while the
+     * program's Booking changed email is on and was switched on at or
+     * before the change (its claimed_ts). Called by every writer that makes
+     * a change done (TeamOversight_Program_Changes); the dedupe key stops a
+     * second row for the same change. Never throws. Returns the new row's
+     * id, 0 when none was queued.
+     */
+    public static function queue_changed($change_id) {
+        try {
+            return self::queue_changed_now(intval($change_id));
+        } catch (\Throwable $e) {
+            error_log('Club Manager: a Booking changed email was not queued: ' . $e->getMessage());
+            return 0;
+        }
+    }
+
+    private static function queue_changed_now($change_id) {
+        if ($change_id <= 0 || !self::table_exists()) {
+            return 0;
+        }
+        $change = self::change_row($change_id);
+        if ($change === null || !self::change_done($change, '')) {
+            return 0;
+        }
+        $key = (string) $change['program'];
+        $uid = intval($change['user_id']);
+        if ($key === '' || strlen($key) > 64 || $uid <= 0) {
+            return 0;
+        }
+        $mail = self::mail_switch($key, 'changed');
+        $at = intval($change['claimed_ts']) > 0 ? intval($change['claimed_ts']) : intval($change['created_ts']);
+        if (!$mail['on'] || $mail['since'] > $at) {
+            return 0;
+        }
+        $vid = (string) $change['kind'] === 'swap' ? intval($change['to_variation']) : intval($change['from_variation']);
+        return self::insert_row(array(
+            'dedupe_key' => 'changed|' . $change_id,
+            'program' => $key,
+            'kind' => 'changed',
+            'user_id' => $uid,
+            'product_id' => $vid > 0 ? intval(wp_get_post_parent_id($vid)) : 0,
+            'variation_id' => $vid,
+            'order_id' => intval($change['order_id']),
+            'stamp' => $change_id,
+            'due_ts' => time() + self::BOOKED_DELAY,
+        ));
+    }
+
+    /** A member change's journal row (TeamOversight_Program_Changes::row()), or null. */
+    private static function change_row($change_id) {
+        if (intval($change_id) <= 0 || !class_exists('TeamOversight_Program_Changes') || !method_exists('TeamOversight_Program_Changes', 'row')) {
+            return null;
+        }
+        $row = TeamOversight_Program_Changes::row(intval($change_id));
+        return is_array($row) ? $row : null;
+    }
+
+    /** Whether a journal row is a done change (a move or a cancel) of program $key ('' for any program). */
+    private static function change_done(array $change, $key) {
+        return isset($change['kind'], $change['state'], $change['program'])
+            && in_array((string) $change['kind'], array('swap', 'cancel'), true)
+            && (string) $change['state'] === 'done'
+            && ((string) $key === '' || (string) $change['program'] === (string) $key);
+    }
+
     /** Whether the reminder planner runs at this time: from 12:00 until 17:00, site time. */
     public static function planning_window($now = null) {
         $hour = intval(wp_date('G', $now === null ? time() : intval($now)));
@@ -1038,7 +1135,7 @@ class TeamOversight_Program_Emails {
         // so a row made while this email was being built is never marked merged.
         $send_start = time();
         try {
-            list($reason, $context) = self::judge($row, $clock, $cache);
+            list($reason, $context) = self::judge($row, $clock, $cache, $send_start);
             if ($reason !== '') {
                 $wpdb->query($wpdb->prepare("UPDATE {$table} SET status = 'skipped', reason = %s WHERE id = %d AND status = 'sending'", $reason, $id));
                 return array('skipped', $reason, 0);
@@ -1061,6 +1158,12 @@ class TeamOversight_Program_Emails {
                 $merged = intval($wpdb->query($wpdb->prepare("UPDATE {$table} SET status = 'skipped', reason = 'merged'
                     WHERE kind = %s AND program = %s AND user_id = %d AND status = 'queued' AND id <> %d AND created_ts < %d",
                     $kind, $key, $uid, $id, $send_start)));
+            } elseif ($kind === 'changed' && !empty($context['merge'])) {
+                // 2.2.0: exactly the rows whose changes the email listed (judge() picked them: queued, made
+                // before the send began, their change still done); any other waits to be judged on its own.
+                $merge_ids = implode(',', array_map('intval', (array) $context['merge']));
+                $merged = intval($wpdb->query($wpdb->prepare("UPDATE {$table} SET status = 'skipped', reason = 'merged'
+                    WHERE kind = 'changed' AND program = %s AND user_id = %d AND status = 'queued' AND id IN ({$merge_ids})", $key, $uid)));
             }
             return array('sent', '', $merged);
         }
@@ -1087,9 +1190,11 @@ class TeamOversight_Program_Emails {
     /**
      * Spec 2.6.5: a row judged again at send time. Returns array(reason,
      * context): reason '' to send it, with the context render() needs (the
-     * upcoming rows already read, the session).
+     * upcoming rows already read, the session; for Booking changed the
+     * changes to list and the outbox rows they came from, `merge`).
+     * $send_start: when the send began (2.2.0, the Booking changed merge).
      */
-    private static function judge($row, $clock, array &$cache) {
+    private static function judge($row, $clock, array &$cache, $send_start = 0) {
         $key = (string) $row->program;
         $kind = (string) $row->kind;
         $uid = intval($row->user_id);
@@ -1110,6 +1215,30 @@ class TeamOversight_Program_Emails {
         }
         if (self::duplicate($row)) {
             return array('duplicate', $context);
+        }
+        if ($kind === 'changed') {
+            // 2.2.0 (spec 4.11): the change must still be done. Member reminder settings don't apply: this
+            // confirms something the member did. The account's other waiting Booking changed rows of the
+            // program made before the send began, whose changes are done, go in this email too (merged).
+            $change = self::change_row($stamp);
+            if ($change === null || !self::change_done($change, $key)) {
+                return array('not_done', $context);
+            }
+            $changes = array(intval($change['id']) => $change);
+            $merge = array();
+            foreach (self::waiting_changed($row, $send_start > 0 ? $send_start : time()) as $other) {
+                $other_change = self::change_row(intval($other->stamp));
+                if ($other_change === null || !self::change_done($other_change, $key) || isset($changes[intval($other_change['id'])])) {
+                    continue;
+                }
+                $changes[intval($other_change['id'])] = $other_change;
+                $merge[] = intval($other->id);
+            }
+            ksort($changes);
+            $context['changes'] = array_values($changes);
+            $context['merge'] = $merge;
+            $context['rows'] = self::cached_upcoming($key, $uid, $clock, $cache);
+            return array('', $context);
         }
         if ($kind === 'booked') {
             $order = function_exists('wc_get_order') ? wc_get_order(intval($row->order_id)) : false;
@@ -1177,6 +1306,11 @@ class TeamOversight_Program_Emails {
             if (self::session_start($session) <= $clock) {
                 return array('late', $context);
             }
+            // 2.2.0 (spec 4.11): every line of the account on the session is a member cancel that went
+            // through (done or unrecorded, handled or not): they cancelled it themselves before the club did.
+            if (self::member_cancelled($pid, $vid, $uid, $cache)) {
+                return array('member_cancelled', $context);
+            }
         } else {
             if ($session === null || $session['status'] === 'trash' || $session['state'] === 'cancelled') {
                 return array('cancelled', $context);
@@ -1210,10 +1344,61 @@ class TeamOversight_Program_Emails {
         } elseif ($kind === 'venue') {
             $n = $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$table} WHERE kind = 'venue' AND program = %s AND stamp = %d AND user_id = %d AND status = 'sent' AND id <> %d",
                 (string) $row->program, intval($row->stamp), intval($row->user_id), intval($row->id)));
+        } elseif ($kind === 'changed') {
+            $n = $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$table} WHERE kind = 'changed' AND stamp = %d AND user_id = %d AND status = 'sent' AND id <> %d",
+                intval($row->stamp), intval($row->user_id), intval($row->id)));
         } else {
             return false;
         }
         return intval($n) > 0;
+    }
+
+    /**
+     * 2.2.0: the account's other waiting Booking changed rows of the row's
+     * program, made before $before, oldest first, at most CHANGES_MAX - 1
+     * (the rest go in a later email).
+     */
+    private static function waiting_changed($row, $before) {
+        global $wpdb;
+        return (array) $wpdb->get_results($wpdb->prepare('SELECT * FROM ' . self::table()
+            . " WHERE kind = 'changed' AND program = %s AND user_id = %d AND status = 'queued' AND id <> %d AND created_ts < %d ORDER BY id LIMIT %d",
+            (string) $row->program, intval($row->user_id), intval($row->id), intval($before), self::CHANGES_MAX - 1));
+    }
+
+    /**
+     * 2.2.0 (spec 4.11): whether every line the account holds on the session
+     * (refunded lines included) is a member cancel that went through
+     * (TeamOversight_Program_Changes::member_cancelled_items(), which reads
+     * went_through(): done or unrecorded, handled or not). False when the
+     * account holds no line there, or the journal isn't in this build.
+     */
+    private static function member_cancelled($pid, $vid, $uid, array &$cache) {
+        if (!class_exists('TeamOversight_Program_Changes') || !method_exists('TeamOversight_Program_Changes', 'member_cancelled_items')) {
+            return false;
+        }
+        $ck = 'all|' . intval($vid);
+        if (!isset($cache[$ck])) {
+            if ($pid <= 0) {
+                $pid = intval(wp_get_post_parent_id($vid));
+            }
+            $cache[$ck] = TeamOversight_Programs::get_line_attendees($pid, array(intval($vid)), true);
+        }
+        $items = array();
+        foreach ($cache[$ck] as $card) {
+            if (intval($card['user_id']) === intval($uid) && intval($card['order_item_id']) > 0) {
+                $items[] = intval($card['order_item_id']);
+            }
+        }
+        if (empty($items)) {
+            return false;
+        }
+        $cancelled = TeamOversight_Program_Changes::member_cancelled_items($items);
+        foreach ($items as $item_id) {
+            if (!isset($cancelled[$item_id])) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Reminders off for this account: the calendar's own reader, else the usermeta it keeps (off = 'off'). */
@@ -1405,6 +1590,9 @@ class TeamOversight_Program_Emails {
         if ($wants_details) {
             $blocks['details'] = self::details_block($key, $kind, $session, $rows);
         }
+        if (self::has_token($body, 'changes')) {
+            $blocks['changes'] = self::changes_block(isset($context['changes']) && is_array($context['changes']) ? $context['changes'] : array());
+        }
         if ($kind === 'reminder') {
             // The fixed note after the message: the body's own {next_steps} lines go, the note's line is added last.
             $body = rtrim(preg_replace('/^[ \t]*\{\s*next_steps\s*(?::[^{}\n]*)?\}[ \t]*$/mi', '', $body));
@@ -1477,10 +1665,17 @@ class TeamOversight_Program_Emails {
      * the listed sessions use more than one venue (always in the venue
      * email); at most SESSIONS_MAX lines and "and N more on your Book page".
      * The cancel email heads it "Your other sessions are still on:". No
-     * rows: an empty block (render() then leaves it out).
+     * rows: an empty block (render() then leaves it out); in Booking
+     * changed (2.2.0) CHANGED_NONE_WORDS instead.
      */
     private static function sessions_block($kind, array $rows) {
         if (empty($rows)) {
+            if ($kind === 'changed') {
+                return array(
+                    'html' => TeamOversight_Email::box(TeamOversight_Email::paragraph(esc_html(self::CHANGED_NONE_WORDS), 15, TeamOversight_Email::INK, '0'), TeamOversight_Email::LIGHT, false),
+                    'text' => self::CHANGED_NONE_WORDS,
+                );
+            }
             return array('html' => '', 'text' => '');
         }
         $shown = array_slice($rows, 0, self::SESSIONS_MAX);
@@ -1518,6 +1713,55 @@ class TeamOversight_Program_Emails {
             'html' => TeamOversight_Email::box($inner, TeamOversight_Email::LIGHT, false),
             'text' => ($head !== '' ? $head . "\n" : '') . implode("\n", $lines),
         );
+    }
+
+    /**
+     * 2.2.0 {changes} (spec 4.11): one line per member change, oldest first,
+     * at most CHANGES_MAX: "Moved: Sun 24 Jan 2027, 5:00pm → Sun 31 Jan
+     * 2027, 5:00pm" or "Cancelled: Sun 7 Feb 2027, 5:00pm to 7:00pm".
+     * Dates, times and nothing else: never a money figure (the email goes
+     * to the account's copy addresses too). No changes: an empty block.
+     */
+    private static function changes_block(array $changes) {
+        $lines = array();
+        foreach (array_slice($changes, 0, self::CHANGES_MAX) as $change) {
+            $line = is_array($change) ? self::change_line($change) : '';
+            if ($line !== '') {
+                $lines[] = $line;
+            }
+        }
+        if (empty($lines)) {
+            return array('html' => '', 'text' => '');
+        }
+        return array(
+            'html' => TeamOversight_Email::box(TeamOversight_Email::paragraph(implode('<br>', array_map('esc_html', $lines)), 15, TeamOversight_Email::INK, '0'), TeamOversight_Email::LIGHT, false),
+            'text' => implode("\n", $lines),
+        );
+    }
+
+    /** One {changes} line from a journal row (a swap or a cancel); '' for anything else. */
+    private static function change_line(array $change) {
+        $kind = isset($change['kind']) ? (string) $change['kind'] : '';
+        $from = self::change_session(isset($change['from_date']) ? $change['from_date'] : '', isset($change['from_slot']) ? $change['from_slot'] : '', '');
+        if ($kind === 'swap') {
+            $to = self::change_session(isset($change['to_date']) ? $change['to_date'] : '', isset($change['to_slot']) ? $change['to_slot'] : '', '');
+            return 'Moved: ' . $from . ' → ' . $to;
+        }
+        if ($kind === 'cancel') {
+            $vid = isset($change['from_variation']) ? intval($change['from_variation']) : 0;
+            $end = $vid > 0 && class_exists('TeamOversight_Program_Sessions') ? (string) get_post_meta($vid, TeamOversight_Program_Sessions::META_END, true) : '';
+            return 'Cancelled: ' . self::change_session(isset($change['from_date']) ? $change['from_date'] : '', isset($change['from_slot']) ? $change['from_slot'] : '', $end);
+        }
+        return '';
+    }
+
+    /** "Sun 24 Jan 2027, 5:00pm", or with an end "Sun 24 Jan 2027, 5:00pm to 7:00pm". */
+    private static function change_session($date, $slot, $end) {
+        $date = (string) $date;
+        $words = $date !== '' && class_exists('TeamOversight_Program_Sessions') ? TeamOversight_Program_Sessions::date_label($date) : $date;
+        $time = (string) $slot === '' ? '' : ((string) $end !== '' ? self::time_words((string) $slot, (string) $end)
+            : (class_exists('TeamOversight_Program_Sessions') ? TeamOversight_Program_Sessions::time_label((string) $slot) : (string) $slot));
+        return $words . ($time !== '' ? ', ' . $time : '');
     }
 
     /**
@@ -1663,7 +1907,7 @@ class TeamOversight_Program_Emails {
 
     /**
      * The tab: the flash (the Setup class's, for this tab only), the gate
-     * sentence, the Session details box, the four email cards, Send me the
+     * sentence, the Session details box, a card per email, Send me the
      * test emails and Recent emails. manage_options only; reads and takes
      * the user's flash, writes nothing else.
      */
@@ -1797,11 +2041,20 @@ class TeamOversight_Program_Emails {
         }
         $first = $rows[0];
         $session = array('date' => $first['date'], 'start' => $first['start'], 'end' => $first['end'], 'venue' => $first['venue'], 'reason' => self::SAMPLE_REASON);
+        // 2.2.0: Booking changed's sample changes: the first session moved a week on, and one cancelled a week before it.
+        $tz = wp_timezone();
+        $moved_from = (new DateTimeImmutable($first['date'] . ' 00:00:00', $tz))->modify('-7 days')->format('Y-m-d');
+        $cancelled = (new DateTimeImmutable($first['date'] . ' 00:00:00', $tz))->modify('-14 days')->format('Y-m-d');
+        $changes = array(
+            array('kind' => 'swap', 'from_date' => $moved_from, 'from_slot' => $first['start'], 'to_date' => $first['date'], 'to_slot' => $first['start'], 'from_variation' => 0),
+            array('kind' => 'cancel', 'from_date' => $cancelled, 'from_slot' => $first['start'], 'from_variation' => intval($first['variation_id'])),
+        );
         return array(
             'booked' => array('rows' => $rows),
             'cancelled' => array('rows' => array_slice($rows, 1), 'session' => $session),
             'reminder' => array('rows' => $rows, 'session' => $session),
             'venue' => array('rows' => $rows, 'session' => $session),
+            'changed' => array('rows' => $rows, 'changes' => $changes),
         );
     }
 
@@ -1843,7 +2096,7 @@ class TeamOversight_Program_Emails {
             . '<input type="hidden" name="action" value="' . esc_attr(self::TEST_ACTION) . '">'
             . '<input type="hidden" name="key" value="' . esc_attr($key) . '">'
             . wp_nonce_field(self::TEST_NONCE_PREFIX . $key, '_wpnonce', true, false)
-            . '<p class="description">All four go to ' . esc_html($user ? (string) $user->user_email : 'you') . ' with [TEST] before the subject, in the saved wording, including any switched off. No copies go to extra addresses.</p>'
+            . '<p class="description">Every email above goes to ' . esc_html($user ? (string) $user->user_email : 'you') . ' with [TEST] before the subject, in the saved wording, including any switched off. No copies go to extra addresses.</p>'
             . '<p><button type="submit" class="button">Send me the test emails</button></p></form></div>';
     }
 
@@ -1879,6 +2132,8 @@ class TeamOversight_Program_Emails {
             $session = '';
             if ((string) $row->kind === 'booked') {
                 $session = 'Order #' . intval($row->order_id);
+            } elseif ((string) $row->kind === 'changed') {
+                $session = 'Order #' . intval($row->order_id) . ', change #' . intval($row->stamp);
             } elseif (intval($row->variation_id) > 0 && class_exists('TeamOversight_Program_Sessions')) {
                 $pid = intval($row->product_id) > 0 ? intval($row->product_id) : intval(wp_get_post_parent_id(intval($row->variation_id)));
                 if (!isset($children[$pid])) {
@@ -1924,7 +2179,7 @@ class TeamOversight_Program_Emails {
 
     /**
      * The test send ($post unslashed; public for the tests): manage_options,
-     * the signed-in user, the program's nonce. All four emails go to the
+     * the signed-in user, the program's nonce. Every email goes to the
      * administrator's own address with "[TEST] " + the subject, in the
      * stored wording even when switched off, with no copies header, drawn
      * like the previews. Returns array(ok, messages, sent, failed, key).

@@ -110,6 +110,8 @@ class TeamOversight_Program_Setup {
         'venue', 'bring', 'good_to_know', 'mail_booked', 'mail_cancelled', 'mail_reminder', 'mail_venue',
         // 2.2.0: the Member changes box (TeamOversight_Program_Changes::open_to() is the switches' one reader).
         'swap_mode', 'cancel_mode', 'change_hours', 'swap_limit',
+        // 2.2.0: the Booking changed email (spec 4.11), off by default.
+        'mail_changed',
     );
 
     /**
@@ -125,7 +127,7 @@ class TeamOversight_Program_Setup {
     const MAX_SWAP_LIMIT = 9;
 
     /**
-     * 2.1.0: the four emails' fields, each array(on, since, subject, heading,
+     * 2.1.0: the emails' fields (2.2.0 adds mail_changed), each array(on, since, subject, heading,
      * body): on a bool; since the time the switch was last turned on (0
      * while off), stamped only by save_locked(); subject, heading and body
      * plain text, '' meaning the built-in wording. Name => the email's name
@@ -136,6 +138,7 @@ class TeamOversight_Program_Setup {
         'mail_cancelled' => 'Session cancelled',
         'mail_reminder' => 'Reminder',
         'mail_venue' => 'Venue changed',
+        'mail_changed' => 'Booking changed',
     );
     const MAIL_KEYS = array('on', 'since', 'subject', 'heading', 'body');
     const BRING_MAX = 500;
@@ -202,6 +205,7 @@ class TeamOversight_Program_Setup {
             'mail_cancelled' => self::mail_default(),
             'mail_reminder' => self::mail_default(),
             'mail_venue' => self::mail_default(),
+            'mail_changed' => self::mail_default(),
             // 2.2.0: members change nothing until a switch is moved; changes close 24 hours before a session;
             // a booked line moves at most 3 times.
             'swap_mode' => 'off',
@@ -376,6 +380,7 @@ class TeamOversight_Program_Setup {
             case 'mail_cancelled':
             case 'mail_reminder':
             case 'mail_venue':
+            case 'mail_changed':
                 return self::check_mail($field, $value, $full);
             case 'swap_mode':
             case 'cancel_mode':
@@ -537,6 +542,7 @@ class TeamOversight_Program_Setup {
             'mail_cancelled' => 'Session cancelled email',
             'mail_reminder' => 'Reminder email',
             'mail_venue' => 'Venue changed email',
+            'mail_changed' => 'Booking changed email',
             'swap_mode' => 'Members can change sessions',
             'cancel_mode' => 'Members can cancel sessions',
             'change_hours' => 'Change deadline (hours before the session starts)',
@@ -1598,11 +1604,11 @@ class TeamOversight_Program_Setup {
      * The boxes that save fields (1.86.0, club 4: Booking, Standard price,
      * Discounts, Blocks; days, times and places are given when sessions
      * are added), and the product actions (design 6.4, 6.5). 2.1.0: the
-     * Emails tab's boxes (EMAIL_BOXES: Session details and the four emails)
+     * Emails tab's boxes (EMAIL_BOXES: Session details and the emails)
      * post here too and come back to the Emails tab.
      */
-    const BOXES = array('booking', 'changes', 'price', 'tiers', 'blocks', 'details', 'mail_booked', 'mail_cancelled', 'mail_reminder', 'mail_venue');
-    const EMAIL_BOXES = array('details', 'mail_booked', 'mail_cancelled', 'mail_reminder', 'mail_venue');
+    const BOXES = array('booking', 'changes', 'price', 'tiers', 'blocks', 'details', 'mail_booked', 'mail_cancelled', 'mail_reminder', 'mail_venue', 'mail_changed');
+    const EMAIL_BOXES = array('details', 'mail_booked', 'mail_cancelled', 'mail_reminder', 'mail_venue', 'mail_changed');
     /** 2.1.0: the Session details box's tick, posted '1' when ticked (drawn only while Venue changed is on). */
     const NOTIFY_FIELD = 'notify_venue';
     /** A post from a box that left the tab in 1.86.0 (a page opened before it) is refused, C9. */
@@ -1720,7 +1726,7 @@ class TeamOversight_Program_Setup {
 
     /**
      * 2.1.0 (spec 2.4.6): the tab a box's post comes back to: the Session
-     * details box and the four email boxes go to the Emails tab, every other
+     * details box and the email boxes go to the Emails tab, every other
      * box and every product action to the Setup tab. Pure.
      */
     public static function tab_for_box($box) {
@@ -2022,6 +2028,7 @@ class TeamOversight_Program_Setup {
             case 'mail_cancelled':
             case 'mail_reminder':
             case 'mail_venue':
+            case 'mail_changed':
                 // 2.1.0: on, subject, heading and message; wording identical to
                 // the built-in text is stored as '' (TeamOversight_Email::collect_wording()).
                 // A posted since is never read: save_locked() stamps it.
