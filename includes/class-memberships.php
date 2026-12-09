@@ -941,7 +941,11 @@ class TeamOversight_Memberships {
             return array('left', 0);
         }
         $today = current_time('Y-m-d');
-        if ($g->end_date < $today && !$revive) {
+        // Ended (it ran out, or it covers nothing: a grant that hadn't started when nothing was left
+        // booked ends the day before its start, which may still be on or after today). Only the order
+        // paid again (follow_paid_order(), the league's restore_cancelled()) brings it back, never the
+        // daily pass or a reopened order that nobody has paid (2.1.2 check).
+        if (($g->end_date < $today || $g->end_date < $g->start_date) && !$revive) {
             return array('left', 0);
         }
         list($new_start, $new_end) = self::followed_dates($g->start_date, $g->end_date, $window, $today);
@@ -1109,7 +1113,7 @@ class TeamOversight_Memberships {
         }
         $rows = $wpdb->get_results($wpdb->prepare("
             SELECT order_id, product_id FROM {$wpdb->prefix}team_memberships
-            WHERE follow_start IS NOT NULL AND follow_end IS NOT NULL AND end_date >= %s AND order_id > 0 AND product_id > 0
+            WHERE follow_start IS NOT NULL AND follow_end IS NOT NULL AND end_date >= %s AND end_date >= start_date AND order_id > 0 AND product_id > 0
             GROUP BY order_id, product_id
             ORDER BY order_id, product_id
         ", current_time('Y-m-d')));
