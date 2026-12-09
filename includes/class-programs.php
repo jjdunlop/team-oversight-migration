@@ -1913,6 +1913,7 @@ class TeamOversight_Programs {
                          data-search="<?php echo esc_attr(strtolower($attendee['name'] . ' ' . $attendee['email'])); ?>">
                         <div class="cac-header">
                             <span class="cac-name"><?php echo esc_html($attendee['name']); ?></span>
+                            <?php echo self::age_html($attendee['user_id'], $session_date !== '' ? $session_date : current_time('Y-m-d')); ?>
                             <span class="cac-chips">
                                 <?php if ($is_first): ?>
                                     <span class="verdict-chip chip-firsttimer" title="First session of this program — say hello, check they know where to go, and confirm their emergency contact.">👋 New here</span>
@@ -2140,6 +2141,7 @@ class TeamOversight_Programs {
         .murvc-sessions .coach-applicant-card { border: 1px solid #dcdcde; border-radius: 6px; padding: 10px 14px; margin-bottom: 8px; background: #fff; }
         .murvc-sessions .cac-header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
         .murvc-sessions .cac-name { font-weight: 600; font-size: 15px; }
+        .murvc-sessions .cac-age { font-size: 13px; color: #50575e; white-space: nowrap; }
         .murvc-sessions .cac-chips { margin-left: auto; }
         .murvc-sessions .cac-meta { font-size: 13px; color: #555; margin: 4px 0; }
         .murvc-sessions .verdict-chip { display: inline-block; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 10px; }
@@ -2323,6 +2325,22 @@ class TeamOversight_Programs {
             );
         }
         return $cards;
+    }
+
+    /**
+     * 2.1.3 (club request, 9 Dec 2026): "Age 12" beside a roll card's name,
+     * the account's age on the session day from its profile birth_date
+     * (TeamOversight_Profile_Rules::age_on()); '' with no account or no
+     * usable date of birth. Both rolls prime the accounts' meta first
+     * (cache_users()), so this reads no extra rows.
+     */
+    private static function age_html($user_id, $on) {
+        $user_id = intval($user_id);
+        if ($user_id <= 0 || !class_exists('TeamOversight_Profile_Rules')) {
+            return '';
+        }
+        $age = TeamOversight_Profile_Rules::age_on(get_user_meta($user_id, 'birth_date', true), (string) $on);
+        return $age === null ? '' : '<span class="cac-age">Age ' . intval($age) . '</span>';
     }
 
     /** A name for comparing: entities decoded, trimmed, spaces squeezed, lowercased. */
@@ -2539,6 +2557,8 @@ class TeamOversight_Programs {
                          data-search="<?php echo esc_attr(strtolower($card['player'] . ' ' . $card['name'] . ' ' . $card['email'])); ?>">
                         <div class="cac-header">
                             <span class="cac-name"><?php echo esc_html($shown_name); ?></span>
+                            <?php // A line naming someone else (1.86.0) isn't the account holder, so the account's age isn't theirs. ?>
+                            <?php echo $booked_by ? '' : self::age_html($card['user_id'], $selected_date); ?>
                             <span class="cac-chips">
                                 <?php if ($is_first): ?>
                                     <span class="verdict-chip chip-firsttimer" title="First session of this program — say hello, check they know where to go, and confirm their emergency contact.">👋 New here</span>

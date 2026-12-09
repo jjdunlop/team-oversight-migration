@@ -16,6 +16,7 @@ if (!defined('ABSPATH')) {
  * institution a person studies at for a season from 2027, and Payment
  * Management's fee-info line asks fee_institution_source() for the same
  * answer with where it came from. Never copy the rule: add a caller.
+ * 2.1.3 adds age_on(), the age the Club Programs roll shows.
  */
 class TeamOversight_Profile_Rules {
 
@@ -52,6 +53,28 @@ class TeamOversight_Profile_Rules {
             return null;
         }
         return TeamOversight_Fee_Timeline::parse_date(str_replace('/', '-', trim((string) $raw)));
+    }
+
+    /** The oldest age age_on() gives; anything older is a typing slip in the date of birth. */
+    const AGE_MAX = 110;
+
+    /**
+     * 2.1.3 (club request, 9 Dec 2026): a person's age in whole years on
+     * $on ('Y-m-d'), from their profile's date of birth ($birth, read by
+     * parse_date()). Null when either isn't a real date, the birth is after
+     * $on, or the age would be over AGE_MAX. A 29 February birthday counts
+     * from 1 March in a year without one.
+     */
+    public static function age_on($birth, $on) {
+        $birth = self::parse_date($birth);
+        $on = is_string($on) ? TeamOversight_Fee_Timeline::parse_date($on) : null;
+        if ($birth === null || $on === null || $birth > $on) {
+            return null;
+        }
+        list($by, $bm, $bd) = array_map('intval', explode('-', $birth));
+        list($oy, $om, $od) = array_map('intval', explode('-', $on));
+        $age = $oy - $by - (($om * 100 + $od) < ($bm * 100 + $bd) ? 1 : 0);
+        return $age <= self::AGE_MAX ? $age : null;
     }
 
     /**
