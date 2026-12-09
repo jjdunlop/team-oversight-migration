@@ -2,7 +2,7 @@
 /**
  * Plugin Name: MURVC Club Manager
  * Description: MURVC club management: membership tiers and reporting (Club Membership), VVL trials, selections, assignments, fees and readiness (VVL Oversight), casual program attendance (Club Programs), coach profiles (Coaches), the club's policies and AGM papers (Club documents), and the Keep it up volleyball game with its members' leaderboard.
- * Version: 2.1.1
+ * Version: 2.1.2
  * Author: MURVC
  * Requires at least: 5.0
  * Requires PHP: 7.4
@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('TEAM_OVERSIGHT_VERSION', '2.1.1');
+define('TEAM_OVERSIGHT_VERSION', '2.1.2');
 define('TEAM_OVERSIGHT_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('TEAM_OVERSIGHT_PLUGIN_URL', plugin_dir_url(__FILE__));
 
@@ -163,6 +163,8 @@ function team_oversight_create_tables() {
                 granted_by bigint(20) unsigned DEFAULT NULL,
                 note varchar(255) DEFAULT '',
                 created_date datetime DEFAULT CURRENT_TIMESTAMP,
+                follow_start date DEFAULT NULL,
+                follow_end date DEFAULT NULL,
                 PRIMARY KEY (id),
                 KEY user_id (user_id),
                 KEY tier (tier),

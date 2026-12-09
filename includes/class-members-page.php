@@ -388,6 +388,13 @@ class TeamOversight_Members_Page {
         global $wpdb;
 
         $p = $wpdb->prefix;
+        // 2.1.2: a grant that follows bookings and still holds the dates
+        // the site last set on it (follow_start / follow_end) is left out:
+        // its own log line (Membership moved with bookings) says what the
+        // refund or cancellation did. One changed by hand still shows.
+        $followed = TeamOversight_Memberships::has_follow_columns()
+            ? " AND NOT (m.follow_start IS NOT NULL AND m.follow_end IS NOT NULL AND m.follow_start = m.start_date AND m.follow_end = m.end_date)"
+            : '';
         // Per refunded order: the products its refunds covered, 0 standing
         // for a refund with no product lines.
         $from = "
@@ -403,7 +410,7 @@ class TeamOversight_Members_Page {
                 AND (FIND_IN_SET(COALESCE(m.product_id, 0), rf.products) OR FIND_IN_SET('0', rf.products))
             LEFT JOIN {$wpdb->users} u ON u.ID = m.user_id
             WHERE m.order_id > 0
-                AND (os.parent_id > 0 OR os.status NOT IN ('wc-processing', 'wc-completed') OR rf.parent_id IS NOT NULL)
+                AND (os.parent_id > 0 OR os.status NOT IN ('wc-processing', 'wc-completed') OR rf.parent_id IS NOT NULL){$followed}
         ";
         $reason = "
             CASE

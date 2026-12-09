@@ -165,6 +165,8 @@ class TeamOversight_Database {
                 granted_by bigint(20) unsigned DEFAULT NULL,
                 note varchar(255) DEFAULT '',
                 created_date datetime DEFAULT CURRENT_TIMESTAMP,
+                follow_start date DEFAULT NULL,
+                follow_end date DEFAULT NULL,
                 PRIMARY KEY (id),
                 KEY user_id (user_id),
                 KEY tier (tier),
@@ -726,6 +728,16 @@ class TeamOversight_Database {
             && !$wpdb->get_var("SHOW TABLES LIKE '{$wpdb->prefix}team_program_emails'")) {
             require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
             dbDelta(TeamOversight_Program_Emails::table_sql());
+        }
+
+        // 2.1.2: a grant that follows bookings (club decision, 9 Dec 2026) keeps the dates the site last set on it in
+        // follow_start / follow_end (NULL = it doesn't follow). Columns only: nothing that exists moves at deploy
+        // (TeamOversight_Memberships::follow_backfill() is run by hand). The table is made above; once the columns
+        // are there a load issues one SHOW COLUMNS and no ALTER.
+        $mem_table = $wpdb->prefix . 'team_memberships';
+        if (empty($wpdb->get_results("SHOW COLUMNS FROM {$mem_table} LIKE 'follow_end'"))) {
+            $has_start = !empty($wpdb->get_results("SHOW COLUMNS FROM {$mem_table} LIKE 'follow_start'"));
+            $wpdb->query("ALTER TABLE {$mem_table} " . ($has_start ? '' : 'ADD COLUMN follow_start date DEFAULT NULL, ') . 'ADD COLUMN follow_end date DEFAULT NULL');
         }
 
         // 1.87.0: from 2027 JPL and YSL are separate fee classes (club decision, 4 Nov 2026). The one-off data step

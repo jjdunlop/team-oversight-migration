@@ -69,6 +69,9 @@ class TeamOversight_Log {
                 'membership_expired' => 'Expired',
                 'membership_revoked' => 'Revoked',
                 'membership_order_refunded' => 'Order refunded or cancelled',
+                // 2.1.2: a club program's grant follows its bookings (TeamOversight_Memberships::follow()).
+                'membership_followed' => 'Membership moved with bookings',
+                'membership_follow_left' => 'Membership left as it was set by hand',
                 'membership_grant' => 'Granted (pre-1.22)',
                 // Duplicate accounts (1.71.0).
                 'account_merged' => 'Accounts merged',

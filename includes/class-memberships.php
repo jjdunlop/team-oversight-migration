@@ -42,7 +42,22 @@ class TeamOversight_Memberships {
     // Orders per page for the paid-order re-scan.
     const RESCAN_BATCH = 200;
 
+    // 2.1.2: grants that follow bookings. follow() takes this lock per
+    // grant (the prefix plus the grant id) for at most FOLLOW_LOCK_WAIT
+    // seconds; not granted, it answers 'busy' and writes nothing.
+    const FOLLOW_LOCK_PREFIX = 'murvc_grant_follow_';
+    const FOLLOW_LOCK_WAIT = 5;
+
+    // 2.1.2: asked for each line grant before its dates are set:
+    // apply_filters(LINE_WINDOW_FILTER, null, $item, $order, $mapping, $paid_ymd).
+    // Two Y-m-d dates (start <= end): the grant's dates, and it follows.
+    // false: the line gives no membership. Anything else: months from payment.
+    const LINE_WINDOW_FILTER = 'team_oversight_line_grant_window';
+
     private static $hooks_registered = false;
+
+    /** True once team_memberships has the follow columns (2.1.2); only a true answer is kept for the request. */
+    private static $follow_columns = false;
 
     public function __construct() {
         // The engine gets re-instantiated by admin pages; only the first
@@ -71,6 +86,18 @@ class TeamOversight_Memberships {
         add_action('woocommerce_order_status_refunded', array($this, 'flag_refunded_order'));
         add_action('woocommerce_order_status_cancelled', array($this, 'flag_cancelled_order'));
         add_action('woocommerce_order_refunded', array($this, 'flag_order_refund'), 10, 2);
+
+        // 2.1.2 (club decision, 9 Dec 2026): a club program's one grant per
+        // order follows the sessions still booked on it. At 20, after the
+        // flags above (which skip a grant that follows) and after
+        // handle_order() makes a new grant; processing / completed only act
+        // on a grant that already exists (a cancelled order paid again).
+        add_action('woocommerce_order_refunded', array(__CLASS__, 'follow_refunded_order'), 20, 2);
+        add_action('woocommerce_order_status_refunded', array(__CLASS__, 'follow_reversed_order'), 20);
+        add_action('woocommerce_order_status_cancelled', array(__CLASS__, 'follow_reversed_order'), 20);
+        add_action('woocommerce_order_status_processing', array(__CLASS__, 'follow_paid_order'), 20);
+        add_action('woocommerce_order_status_completed', array(__CLASS__, 'follow_paid_order'), 20);
+        add_action(self::CRON_HOOK, array(__CLASS__, 'follow_daily'), 15);
 
         // Tier/term fields on the product edit screen.
         add_action('woocommerce_product_options_general_product_data', array($this, 'render_product_fields'));
@@ -345,6 +372,7 @@ class TeamOversight_Memberships {
                 };
                 $note = 'one grant for ' . count($dates) . ' session' . (count($dates) === 1 ? '' : 's') . ', ' . $label(reset($sorted)) . ' to ' . $label(end($sorted));
             }
+            // 2.1.2: it follows the bookings from the start (follow_start / follow_end = its dates).
             $this->insert_grant(array(
                 'user_id' => $user_id,
                 'tier' => $mapping['tier'],
@@ -355,6 +383,8 @@ class TeamOversight_Memberships {
                 'order_item_id' => min($ids),
                 'product_id' => $product_id,
                 'note' => $note,
+                'follow_start' => $window_start,
+                'follow_end' => $window_end,
             ));
             $granted++;
         }
@@ -373,17 +403,34 @@ class TeamOversight_Memberships {
                 continue;
             }
 
-            $end = date('Y-m-d', strtotime($start . ' +' . $mapping['months'] . ' months'));
+            // 2.1.2: another plugin may say what a line gives (the Social
+            // League's regos answer with the league row's dates, its team
+            // top-up with false). Two Y-m-d dates, the first not after the
+            // second: the grant runs those dates and follows. false: this
+            // line gives no membership. Anything else: today's rule.
+            $window = apply_filters(self::LINE_WINDOW_FILTER, null, $item, $order, $mapping, $start);
+            if ($window === false) {
+                continue;
+            }
+            $window = self::window_dates($window);
+            if ($window) {
+                list($line_start, $end) = $window;
+            } else {
+                $line_start = $start;
+                $end = date('Y-m-d', strtotime($start . ' +' . $mapping['months'] . ' months'));
+            }
 
             $this->insert_grant(array(
                 'user_id' => $user_id,
                 'tier' => $mapping['tier'],
-                'start_date' => $start,
+                'start_date' => $line_start,
                 'end_date' => $end,
                 'source' => 'purchase',
                 'order_id' => $order_id,
                 'order_item_id' => $item_id,
                 'product_id' => $product_id,
+                'follow_start' => $window ? $line_start : null,
+                'follow_end' => $window ? $end : null,
             ));
             $granted++;
         }
@@ -560,10 +607,13 @@ class TeamOversight_Memberships {
             return 0;
         }
 
+        // 2.1.2: a grant that follows bookings (follow_end set) is never
+        // flagged: its own log line says what happened.
+        $not_followed = self::has_follow_columns() ? ' AND follow_end IS NULL' : '';
         $in = implode(',', array_fill(0, count($item_ids), '%d'));
         $grants = $wpdb->get_results($wpdb->prepare("
             SELECT id, user_id, tier, end_date FROM {$wpdb->prefix}team_memberships
-            WHERE order_item_id IN ($in)
+            WHERE order_item_id IN ($in){$not_followed}
             ORDER BY id
         ", $item_ids));
         if (empty($grants)) {
@@ -659,10 +709,13 @@ class TeamOversight_Memberships {
             return 0;
         }
 
+        // 2.1.2: a grant that follows bookings (follow_end set) is never
+        // flagged: follow_order() moves it and logs that instead.
+        $not_followed = self::has_follow_columns() ? ' AND follow_end IS NULL' : '';
         $in = implode(',', array_fill(0, count($flag_products), '%d'));
         $grants = $wpdb->get_results($wpdb->prepare("
             SELECT id, user_id, tier, end_date FROM {$wpdb->prefix}team_memberships
-            WHERE order_id = %d AND product_id IN ($in)
+            WHERE order_id = %d AND product_id IN ($in){$not_followed}
             ORDER BY id
         ", array_merge(array(intval($order_id)), $flag_products)));
         if (empty($grants)) {
@@ -721,6 +774,483 @@ class TeamOversight_Memberships {
     }
 
     // ------------------------------------------------------------------
+    // Grants that follow bookings (2.1.2, club decision 9 Dec 2026)
+    // ------------------------------------------------------------------
+    //
+    // A club program's grant covers what the person is booked or
+    // registered for: from 7 days before the first session or game night
+    // to 28 days after the last, worked out again whenever that changes.
+    // follow_start / follow_end hold the dates the site last set on such a
+    // grant; NULL means it doesn't follow (every other grant). follow() is
+    // the ONLY writer of a following grant's dates and of those two columns,
+    // apart from the grant insert (handle_order()) and the backfill
+    // (follow_adopt(), from follow_backfill() and the Social League's own).
+
+    // Option: ids of the grants a backfill made follow (not autoloaded; grant
+    // ids, never account ids). A backfill never takes one of them again, so a
+    // grant later changed by hand (its follow columns NULL again) stays as set.
+    const FOLLOW_ADOPTED_OPTION = 'team_oversight_follow_adopted';
+
+    /** True once team_memberships has follow_start / follow_end (the 2.1.2 upgrade ran). */
+    public static function has_follow_columns() {
+        global $wpdb;
+        if (!self::$follow_columns) {
+            self::$follow_columns = !empty($wpdb->get_results("SHOW COLUMNS FROM {$wpdb->prefix}team_memberships LIKE 'follow_end'"));
+        }
+        return self::$follow_columns;
+    }
+
+    /** A real Y-m-d date. */
+    private static function is_ymd($date) {
+        return is_string($date) && preg_match('/^(\d{4})-(\d{2})-(\d{2})$/D', $date, $m) && checkdate(intval($m[2]), intval($m[3]), intval($m[1]));
+    }
+
+    /** array(start, end) when $window holds exactly two real Y-m-d dates, the first not after the second; else null. */
+    public static function window_dates($window) {
+        if (!is_array($window) || count($window) !== 2) {
+            return null;
+        }
+        $window = array_values($window);
+        if (!self::is_ymd($window[0]) || !self::is_ymd($window[1]) || $window[0] > $window[1]) {
+            return null;
+        }
+        return array($window[0], $window[1]);
+    }
+
+    private static function shift_days($ymd, $days) {
+        return date('Y-m-d', strtotime($ymd . ' ' . ($days < 0 ? '-' : '+') . abs(intval($days)) . ' days'));
+    }
+
+    /**
+     * Pure: the dates follow() gives a grant now running $start_date to
+     * $end_date, for the window the bookings give ($window: array(start,
+     * end), or null for nothing booked) on $today. A grant that has started
+     * (start_date today or earlier) keeps its start; otherwise the window's
+     * start. The end is the window's; with nothing booked the grant ends
+     * yesterday, or the day before its start when it hasn't started (it then
+     * covers nothing), and never later than it ends now.
+     */
+    public static function followed_dates($start_date, $end_date, $window, $today) {
+        $started = $start_date <= $today;
+        if ($window) {
+            return array($started ? $start_date : $window[0], $window[1]);
+        }
+        return array($start_date, min($end_date, $started ? self::shift_days($today, -1) : self::shift_days($start_date, -1)));
+    }
+
+    /** "Associate Member from order #1234" (a grant with no order: its number). */
+    private static function follow_grant_words($g) {
+        $tiers = self::get_tiers();
+        $label = isset($tiers[$g->tier]) ? $tiers[$g->tier] : (string) $g->tier;
+        return $label . (intval($g->order_id) > 0 ? ' from order #' . intval($g->order_id) : ' (grant #' . intval($g->id) . ')');
+    }
+
+    private static function follow_day($ymd) {
+        return date('j M Y', strtotime($ymd));
+    }
+
+    /** "3 Dec 2026 to 18 Apr 2027", or "nothing" for an end before the start. */
+    private static function follow_span($start, $end) {
+        return $end < $start ? 'nothing' : self::follow_day($start) . ' to ' . self::follow_day($end);
+    }
+
+    private static function follow_why($why) {
+        $why = trim(rtrim(trim((string) $why), '.'));
+        return $why === '' ? 'bookings changed' : $why;
+    }
+
+    /**
+     * The grant an order line made (the Social League's regos find their
+     * club grant by it), read only: id, user_id, tier, start_date,
+     * end_date, order_id, order_item_id, product_id, follow_start and
+     * follow_end (both null before the 2.1.2 upgrade). Null when none.
+     */
+    public static function grant_for_order_item($order_item_id) {
+        global $wpdb;
+        $order_item_id = intval($order_item_id);
+        if ($order_item_id <= 0) {
+            return null;
+        }
+        $cols = 'id, user_id, tier, start_date, end_date, order_id, order_item_id, product_id' . (self::has_follow_columns() ? ', follow_start, follow_end' : ', NULL AS follow_start, NULL AS follow_end');
+        $row = $wpdb->get_row($wpdb->prepare("SELECT {$cols} FROM {$wpdb->prefix}team_memberships WHERE order_item_id = %d", $order_item_id));
+        return $row ? $row : null;
+    }
+
+    /**
+     * The ONE writer of a following grant's dates (2.1.2). $start / $end:
+     * the window the bookings give now (two Y-m-d dates), or both null (or
+     * '') for nothing booked; anything else writes nothing ('left'). $why
+     * ends the log line ("Social League season dates"). Under the named lock
+     * FOLLOW_LOCK_PREFIX + id (FOLLOW_LOCK_WAIT seconds; not granted:
+     * 'busy', nothing written, and the next event or daily pass tries
+     * again), with a fresh read:
+     *  - follow columns NULL: it doesn't follow, 'left', no log line;
+     *  - dates not its follow columns: changed by hand (Revoke all, say). Both
+     *    columns become NULL, ONE membership_follow_left line, 'left'; every
+     *    later call finds NULL and stays quiet;
+     *  - ended (end_date before today): 'left', quietly, unless $revive (a
+     *    cancelled order paid again, a league rego given back: the only
+     *    things that bring an ended grant back);
+     *  - followed_dates(): the same dates 'same'; else start, end and both
+     *    follow columns written together (compare-and-set), ONE
+     *    membership_followed line, sync_user_roles(), 'moved'.
+     */
+    public static function follow($grant_id, $start, $end, $why, $revive = false) {
+        global $wpdb;
+        $grant_id = intval($grant_id);
+        if ($grant_id <= 0 || !self::has_follow_columns()) {
+            return 'left';
+        }
+        $nothing = ($start === null || $start === '') && ($end === null || $end === '');
+        $window = $nothing ? null : self::window_dates(array($start, $end));
+        if (!$nothing && !$window) {
+            return 'left';
+        }
+        $lock = self::FOLLOW_LOCK_PREFIX . $grant_id;
+        if ((string) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, %d)', $lock, self::FOLLOW_LOCK_WAIT)) !== '1') {
+            return 'busy';
+        }
+        try {
+            list($result, $user_id) = self::follow_locked($grant_id, $window, self::follow_why($why), $revive === true);
+        } finally {
+            $wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
+        }
+        if ($result === 'moved' && $user_id > 0) {
+            (new self())->sync_user_roles($user_id);
+        }
+        return $result;
+    }
+
+    /** follow()'s body, inside the grant's lock: array(result, user id whose roles to sync). */
+    private static function follow_locked($grant_id, $window, $why, $revive) {
+        global $wpdb;
+        $table = $wpdb->prefix . 'team_memberships';
+        $g = $wpdb->get_row($wpdb->prepare("SELECT id, user_id, tier, start_date, end_date, order_id, follow_start, follow_end FROM {$table} WHERE id = %d", $grant_id));
+        if (!$g || $g->follow_start === null || $g->follow_end === null) {
+            return array('left', 0);
+        }
+        if ($g->start_date !== $g->follow_start || $g->end_date !== $g->follow_end) {
+            $cleared = $wpdb->query($wpdb->prepare("UPDATE {$table} SET follow_start = NULL, follow_end = NULL WHERE id = %d AND follow_start = %s AND follow_end = %s", $grant_id, $g->follow_start, $g->follow_end));
+            if ($cleared && class_exists('TeamOversight_Log')) {
+                TeamOversight_Log::add(
+                    'membership_follow_left',
+                    self::follow_grant_words($g) . ' was changed by hand (it covers ' . self::follow_span($g->start_date, $g->end_date) . '; the site last set ' . self::follow_span($g->follow_start, $g->follow_end) . '), so it is left as it is and no longer moves with bookings: ' . $why . '.',
+                    array('user_id' => intval($g->user_id))
+                );
+            }
+            return array('left', 0);
+        }
+        $today = current_time('Y-m-d');
+        if ($g->end_date < $today && !$revive) {
+            return array('left', 0);
+        }
+        list($new_start, $new_end) = self::followed_dates($g->start_date, $g->end_date, $window, $today);
+        if ($new_start === $g->start_date && $new_end === $g->end_date) {
+            return array('same', 0);
+        }
+        $written = $wpdb->query($wpdb->prepare("
+            UPDATE {$table} SET start_date = %s, end_date = %s, follow_start = %s, follow_end = %s
+            WHERE id = %d AND start_date = %s AND end_date = %s AND follow_start = %s AND follow_end = %s
+        ", $new_start, $new_end, $new_start, $new_end, $grant_id, $g->start_date, $g->end_date, $g->follow_start, $g->follow_end));
+        if (!$written) {
+            return array('busy', 0); // changed since the read (a hand change without the lock): the next call sees it
+        }
+        if (class_exists('TeamOversight_Log')) {
+            if ($new_end < $new_start) {
+                $now = ' now covers nothing';
+            } else {
+                $now = ' now runs ' . self::follow_span($new_start, $new_end);
+            }
+            if ($g->end_date < $g->start_date) {
+                $was = 'it covered nothing';
+            } elseif ($new_start === $g->start_date) {
+                $was = 'was to ' . self::follow_day($g->end_date);
+            } else {
+                $was = 'was ' . self::follow_span($g->start_date, $g->end_date);
+            }
+            TeamOversight_Log::add('membership_followed', self::follow_grant_words($g) . $now . ' (' . $was . '): ' . $why . '.', array('user_id' => intval($g->user_id)));
+        }
+        return array('moved', intval($g->user_id));
+    }
+
+    /**
+     * A club program's grant on an order follows the order's sessions
+     * (2.1.2): the grant flag_order_grants() finds (team_memberships by
+     * order_id and product_id), the session dates (line_session_date()) of
+     * that product's lines not fully refunded (TeamOversight_Programs::
+     * refund_state() over refund_summary_for_order(), as flag_order_grants()
+     * reads them), the window from grant_window(); an order Refunded or
+     * Cancelled has nothing booked. Then follow() (moved, same, left, busy;
+     * 'left' too when there is no such grant or order).
+     */
+    public static function follow_order($order_id, $product_id, $why, $revive = false) {
+        global $wpdb;
+        $order_id = intval($order_id);
+        $product_id = intval($product_id);
+        if ($order_id <= 0 || $product_id <= 0 || !function_exists('wc_get_order') || !class_exists('TeamOversight_Program_Booking') || !self::has_follow_columns()) {
+            return 'left';
+        }
+        $grant_id = intval($wpdb->get_var($wpdb->prepare("SELECT id FROM {$wpdb->prefix}team_memberships WHERE order_id = %d AND product_id = %d ORDER BY id LIMIT 1", $order_id, $product_id)));
+        if (!$grant_id) {
+            return 'left';
+        }
+        $order = wc_get_order($order_id);
+        if (!$order || !is_a($order, 'WC_Order')) {
+            return 'left';
+        }
+        $window = self::order_window($order, $product_id);
+        if ($window === false) {
+            return 'left';
+        }
+        return self::follow($grant_id, $window ? $window[0] : null, $window ? $window[1] : null, $why, $revive);
+    }
+
+    /**
+     * What an order's lines of a product still book: array(start, end)
+     * from grant_window(), null for nothing booked (the order Refunded or
+     * Cancelled, or every line fully refunded), false when it can't be
+     * worked out (lines with no session date and no membership term).
+     */
+    private static function order_window($order, $product_id) {
+        if ($order->has_status(array('refunded', 'cancelled'))) {
+            return null;
+        }
+        $summary = null;
+        $dates = array();
+        $kept = 0;
+        foreach ($order->get_items() as $item_id => $item) {
+            if (!method_exists($item, 'get_product_id') || intval($item->get_product_id()) !== intval($product_id)) {
+                continue;
+            }
+            if (class_exists('TeamOversight_Programs')) {
+                if ($summary === null) {
+                    $summary = TeamOversight_Programs::refund_summary_for_order($order->get_id());
+                }
+                $qty = max(1, intval($item->get_quantity()));
+                $total = (float) $item->get_total() + (float) $item->get_total_tax();
+                $refund = isset($summary['lines'][intval($item_id)]) ? $summary['lines'][intval($item_id)] : null;
+                if (TeamOversight_Programs::refund_state($qty, $total, $refund) === 'full') {
+                    continue;
+                }
+            }
+            $kept++;
+            $date = TeamOversight_Program_Booking::line_session_date($item);
+            if ($date !== '') {
+                $dates[] = $date;
+            }
+        }
+        if ($kept === 0) {
+            return null;
+        }
+        $months = 0;
+        if (empty($dates)) {
+            $mapping = (new self())->get_product_mapping(intval($product_id));
+            $months = $mapping ? intval($mapping['months']) : 0;
+            if ($months <= 0) {
+                return false;
+            }
+        }
+        $paid = $order->get_date_paid() ? $order->get_date_paid() : $order->get_date_created();
+        $paid_ymd = $paid ? $paid->date('Y-m-d') : current_time('Y-m-d');
+        return TeamOversight_Program_Booking::grant_window($dates, $paid_ymd, $months);
+    }
+
+    /** follow_order() for each order-mode product on the order: product id => result. */
+    private static function follow_order_products($order_id, $why, $revive = false) {
+        $out = array();
+        if (!function_exists('wc_get_order') || !class_exists('TeamOversight_Program_Booking') || !self::has_follow_columns()) {
+            return $out;
+        }
+        $order = wc_get_order(intval($order_id));
+        if (!$order || !is_a($order, 'WC_Order')) {
+            return $out;
+        }
+        foreach ($order->get_items() as $item) {
+            $product_id = method_exists($item, 'get_product_id') ? intval($item->get_product_id()) : 0;
+            if ($product_id > 0 && !isset($out[$product_id]) && TeamOversight_Program_Booking::grant_mode($product_id) === 'order') {
+                $out[$product_id] = self::follow_order($order->get_id(), $product_id, $why, $revive);
+            }
+        }
+        return $out;
+    }
+
+    /** woocommerce_order_refunded (20): a session line fully refunded moves the grant; a part refund moves nothing. */
+    public static function follow_refunded_order($order_id, $refund_id = 0) {
+        return self::follow_order_products($order_id, 'a refund on the order');
+    }
+
+    /** woocommerce_order_status_refunded / _cancelled (20): nothing is booked, so the grant ends. */
+    public static function follow_reversed_order($order_id) {
+        $order = function_exists('wc_get_order') ? wc_get_order(intval($order_id)) : false;
+        $cancelled = $order && is_a($order, 'WC_Order') && $order->has_status('cancelled');
+        return self::follow_order_products($order_id, $cancelled ? 'the order was cancelled' : 'the order was refunded');
+    }
+
+    /**
+     * woocommerce_order_status_processing / _completed (20, after
+     * handle_order() at 10): a grant that already exists goes back to what
+     * its sessions give (a cancelled order paid again; a grant handle_order()
+     * has just made answers 'same').
+     */
+    public static function follow_paid_order($order_id) {
+        return self::follow_order_products($order_id, 'the order is paid', true);
+    }
+
+    /**
+     * The daily pass (CRON_HOOK, 15): follow_order() for every order-mode
+     * grant still running (end_date today or later) whose follow columns are
+     * set, so anything a 'busy' answer or a failed call missed is caught. The
+     * Social League's grants are its own hourly job's. Returns how many moved.
+     */
+    public static function follow_daily() {
+        global $wpdb;
+        if (!class_exists('TeamOversight_Program_Booking') || !self::has_follow_columns()) {
+            return 0;
+        }
+        $rows = $wpdb->get_results($wpdb->prepare("
+            SELECT order_id, product_id FROM {$wpdb->prefix}team_memberships
+            WHERE follow_start IS NOT NULL AND follow_end IS NOT NULL AND end_date >= %s AND order_id > 0 AND product_id > 0
+            GROUP BY order_id, product_id
+            ORDER BY order_id, product_id
+        ", current_time('Y-m-d')));
+        $modes = array();
+        $moved = 0;
+        foreach ((array) $rows as $row) {
+            $product_id = intval($row->product_id);
+            if (!isset($modes[$product_id])) {
+                $modes[$product_id] = TeamOversight_Program_Booking::grant_mode($product_id);
+            }
+            if ($modes[$product_id] !== 'order') {
+                continue;
+            }
+            if (self::follow_order(intval($row->order_id), $product_id, 'the daily check of the bookings') === 'moved') {
+                $moved++;
+            }
+        }
+        return $moved;
+    }
+
+    /**
+     * The backfill's one writer (2.1.2): a grant still running whose follow
+     * columns are NULL starts following, its follow columns set to its
+     * current dates, under follow()'s lock (compare-and-set) and recorded in
+     * FOLLOW_ADOPTED_OPTION. Returns 'adopted', 'following' (it already
+     * follows), 'left' (no such grant, ended, or a backfill made it follow
+     * before and it was changed by hand since: it stays as set) or 'busy'.
+     * follow() then moves it.
+     */
+    public static function follow_adopt($grant_id) {
+        global $wpdb;
+        $grant_id = intval($grant_id);
+        if ($grant_id <= 0 || !self::has_follow_columns()) {
+            return 'left';
+        }
+        $lock = self::FOLLOW_LOCK_PREFIX . $grant_id;
+        if ((string) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, %d)', $lock, self::FOLLOW_LOCK_WAIT)) !== '1') {
+            return 'busy';
+        }
+        try {
+            $table = $wpdb->prefix . 'team_memberships';
+            $g = $wpdb->get_row($wpdb->prepare("SELECT id, start_date, end_date, follow_start, follow_end FROM {$table} WHERE id = %d", $grant_id));
+            if (!$g || $g->end_date < current_time('Y-m-d')) {
+                return 'left';
+            }
+            if ($g->follow_start !== null || $g->follow_end !== null) {
+                return 'following';
+            }
+            $adopted = get_option(self::FOLLOW_ADOPTED_OPTION, array());
+            $adopted = is_array($adopted) ? array_map('intval', $adopted) : array();
+            if (in_array($grant_id, $adopted, true)) {
+                return 'left';
+            }
+            $set = $wpdb->query($wpdb->prepare("
+                UPDATE {$table} SET follow_start = start_date, follow_end = end_date
+                WHERE id = %d AND follow_start IS NULL AND follow_end IS NULL AND start_date = %s AND end_date = %s
+            ", $grant_id, $g->start_date, $g->end_date));
+            if (!$set) {
+                return 'busy';
+            }
+            $adopted[] = $grant_id;
+            update_option(self::FOLLOW_ADOPTED_OPTION, array_values(array_unique($adopted)), false);
+            return 'adopted';
+        } finally {
+            $wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
+        }
+    }
+
+    /**
+     * 2.1.2 backfill, run by wp eval with the club's go: every order-mode
+     * grant still running whose follow columns are NULL (League grants are
+     * the league's own backfill). The dry run ($apply false) writes nothing
+     * and lists each grant, ids and dates only:
+     * "grant G order O: now START..END -> START..END". Applied:
+     * follow_adopt() then follow_order(), the line ending with the result.
+     * Idempotent: a grant it took follows, so a second run doesn't find it.
+     * $only (grant ids) limits the run to those grants (the tests: staging's
+     * own grants are never touched); empty = every grant. Returns
+     * array(lines, grants, adopted, moved, same, left, busy).
+     */
+    public static function follow_backfill($apply = false, $only = array()) {
+        global $wpdb;
+        $report = array('lines' => array(), 'grants' => 0, 'adopted' => 0, 'moved' => 0, 'same' => 0, 'left' => 0, 'busy' => 0);
+        if (!function_exists('wc_get_order') || !class_exists('TeamOversight_Program_Booking') || !self::has_follow_columns()) {
+            $report['lines'][] = 'Nothing to do: the follow columns or WooCommerce are not there.';
+            return $report;
+        }
+        $today = current_time('Y-m-d');
+        $only = array_values(array_filter(array_map('intval', (array) $only)));
+        $only_sql = $only ? ' AND id IN (' . implode(',', $only) . ')' : '';
+        $rows = $wpdb->get_results($wpdb->prepare("
+            SELECT id, order_id, product_id, start_date, end_date FROM {$wpdb->prefix}team_memberships
+            WHERE follow_start IS NULL AND follow_end IS NULL AND end_date >= %s AND order_id > 0 AND product_id > 0{$only_sql}
+            ORDER BY id
+        ", $today));
+        $adopted = get_option(self::FOLLOW_ADOPTED_OPTION, array());
+        $adopted = is_array($adopted) ? array_map('intval', $adopted) : array();
+        $modes = array();
+        $range = function ($start, $end) {
+            return $start . '..' . $end;
+        };
+        foreach ((array) $rows as $row) {
+            $product_id = intval($row->product_id);
+            if (!isset($modes[$product_id])) {
+                $modes[$product_id] = TeamOversight_Program_Booking::grant_mode($product_id);
+            }
+            if ($modes[$product_id] !== 'order' || in_array(intval($row->id), $adopted, true)) {
+                continue;
+            }
+            $report['grants']++;
+            $head = 'grant ' . intval($row->id) . ' order ' . intval($row->order_id) . ': now ' . $range($row->start_date, $row->end_date) . ' -> ';
+            $order = wc_get_order(intval($row->order_id));
+            $window = ($order && is_a($order, 'WC_Order')) ? self::order_window($order, $product_id) : false;
+            if ($window === false) {
+                $report['lines'][] = $head . 'unchanged (its bookings can\'t be read)';
+                continue;
+            }
+            list($after_start, $after_end) = self::followed_dates($row->start_date, $row->end_date, $window, $today);
+            if (!$apply) {
+                $report['lines'][] = $head . $range($after_start, $after_end);
+                continue;
+            }
+            $took = self::follow_adopt(intval($row->id));
+            if ($took !== 'adopted') {
+                $report[$took === 'busy' ? 'busy' : 'left']++;
+                $report['lines'][] = $head . 'unchanged (' . $took . ')';
+                continue;
+            }
+            $report['adopted']++;
+            $result = self::follow_order(intval($row->order_id), $product_id, 'the bookings, when it started following them');
+            $report[isset($report[$result]) ? $result : 'left']++;
+            $g = $wpdb->get_row($wpdb->prepare("SELECT start_date, end_date FROM {$wpdb->prefix}team_memberships WHERE id = %d", intval($row->id)));
+            $report['lines'][] = $head . ($g ? $range($g->start_date, $g->end_date) : '?') . ' (' . $result . ')';
+        }
+        if (!$report['lines']) {
+            $report['lines'][] = 'No club program grant to backfill.';
+        }
+        return $report;
+    }
+
+    // ------------------------------------------------------------------
     // Grants
     // ------------------------------------------------------------------
 
@@ -739,7 +1269,20 @@ class TeamOversight_Memberships {
             'granted_by' => null,
             'note' => '',
         );
+        // 2.1.2: follow_start / follow_end are written only as a pair of
+        // real dates equal to the grant's own (a grant that follows
+        // bookings starts out holding the dates the site set), and only once
+        // the columns exist; anything else leaves them NULL.
+        $follow_pair = array(
+            isset($data['follow_start']) ? $data['follow_start'] : null,
+            isset($data['follow_end']) ? $data['follow_end'] : null,
+        );
+        unset($data['follow_start'], $data['follow_end']);
         $data = array_merge($defaults, $data);
+        $follow = array();
+        if (self::window_dates($follow_pair) && $follow_pair[0] === $data['start_date'] && $follow_pair[1] === $data['end_date'] && self::has_follow_columns()) {
+            $follow = array('follow_start' => $follow_pair[0], 'follow_end' => $follow_pair[1]);
+        }
 
         if (!$data['user_id'] || !array_key_exists($data['tier'], self::get_tiers()) || !$data['end_date']) {
             return false;
@@ -748,10 +1291,15 @@ class TeamOversight_Memberships {
         // Status BEFORE the grant, so the log can say what actually changed.
         $prev_tier = $this->get_active_tier(intval($data['user_id']));
 
+        $formats = array('%d', '%s', '%s', '%s', '%s', '%d', '%d', '%d', '%d', '%s');
+        if ($follow) {
+            $formats[] = '%s';
+            $formats[] = '%s';
+        }
         $ok = $wpdb->insert(
             $wpdb->prefix . 'team_memberships',
-            $data,
-            array('%d', '%s', '%s', '%s', '%s', '%d', '%d', '%d', '%d', '%s')
+            $data + $follow,
+            $formats
         ) !== false;
 
         if ($ok && class_exists('TeamOversight_Log')) {
