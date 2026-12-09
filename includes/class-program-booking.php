@@ -71,6 +71,10 @@ class TeamOversight_Program_Booking {
     const NONCE_FIELD = 'murvc_book_nonce';
     const NONCE_PREFIX = 'murvc_book_';
     const REMOVE_NONCE_PREFIX = 'murvc_book_remove_';
+    /** 2.2.0 (spec 4.4): a member's change of one booked line: nonce action murvc_book_change_ITEM (per account and line). */
+    const CHANGE_NONCE_PREFIX = 'murvc_book_change_';
+    /** 2.2.0 (spec 4.1): the GET argument that draws the Change view for one order line (the order item id). */
+    const SWAP_ARG = 'swap';
 
     /** Cart item data (design 3.1). */
     const CART_KEY = 'murvc_booking';
@@ -1108,6 +1112,154 @@ class TeamOversight_Program_Booking {
         return isset($venue_names[$vid]) ? ' <span class="murvc-book-venue-name">' . esc_html($venue_names[$vid]) . '</span>' : '';
     }
 
+    /** "Sun 24 Jan" from a Y-m-d ('' for anything else). */
+    private static function day_short($ymd) {
+        if (!is_string($ymd) || !preg_match('/^(\d{4})-(\d{2})-(\d{2})$/D', $ymd, $m) || !checkdate(intval($m[2]), intval($m[3]), intval($m[1]))) {
+            return '';
+        }
+        return gmdate('D j M', gmmktime(0, 0, 0, intval($m[2]), intval($m[3]), intval($m[1])));
+    }
+
+    /**
+     * 2.2.0 (spec 4.1): whether this account may change its sessions of the
+     * program here: the Change switch open to it, the journal there, the
+     * program bookable and selling (as swap_line() asks).
+     */
+    private static function swap_open($key, $user_id) {
+        return class_exists('TeamOversight_Program_Changes') && TeamOversight_Program_Changes::table_exists()
+            && TeamOversight_Program_Changes::open_to((string) $key, 'swap', intval($user_id))
+            && self::bookable((string) $key) && TeamOversight_Program_Sessions::selling((string) $key);
+    }
+
+    /**
+     * 2.2.0 (spec 4.1): Your bookings, replacing 2.1.0's Already booked
+     * list. A details element (open after a change or a notice), summary
+     * "Your bookings: N sessions, Sun 24 Jan to Sun 28 Mar", one row per
+     * paid line from today on in date order: the date, the time, the venue
+     * when the account's sessions use more than one, then Change (a link to
+     * ?swap=ITEM) when the Change switch is open to the account and the
+     * line passes 3.3, else one short grey reason; with no action open to
+     * the account a row shows neither. Cancel comes with stage 3. $lines:
+     * account_lines() rows of the current product dated from today on.
+     */
+    private static function your_bookings($key, array $setup, array $lines, array $unit, $user_id, $open) {
+        $kids = array();
+        foreach ($lines as $line) {
+            $pid = intval($line['product_id']);
+            if (!isset($kids[$pid])) {
+                $kids[$pid] = TeamOversight_Program_Sessions::children($pid);
+            }
+        }
+        $rows = array();
+        $codes = array();
+        foreach ($lines as $line) {
+            $pid = intval($line['product_id']);
+            $vid = intval($line['variation_id']);
+            $kid = isset($kids[$pid][$vid]) ? $kids[$pid][$vid] : null;
+            $slot = is_array($kid) ? (string) $kid['slot'] : '';
+            $end = is_array($kid) ? TeamOversight_Program_Sessions::session_end($kid) : '';
+            $venue = is_array($kid) ? TeamOversight_Program_Sessions::session_venue($kid, $key) : '';
+            $codes[$venue] = true;
+            $rows[] = array('line' => $line, 'slot' => $slot, 'end' => $end, 'venue' => $venue);
+        }
+        usort($rows, function ($a, $b) {
+            $c = strcmp((string) $a['line']['date'], (string) $b['line']['date']);
+            return $c !== 0 ? $c : strcmp($a['slot'], $b['slot']);
+        });
+        $show_venue = count($codes) > 1 && class_exists('TeamOversight_Venues');
+        $swap_open = self::swap_open($key, $user_id);
+        $facts = $swap_open ? TeamOversight_Program_Changes::read_lines(wp_list_pluck($lines, 'item_id')) : array();
+        $n = count($rows);
+        $first = (string) $rows[0]['line']['date'];
+        $last = (string) $rows[$n - 1]['line']['date'];
+        $span = $first === $last ? self::day_short($first) : self::day_short($first) . ' to ' . self::day_short($last);
+        $out = '<details class="murvc-book-booked" id="murvc-book-yours"' . ($open ? ' open' : '') . '><summary>'
+            . esc_html('Your bookings: ' . $n . ' ' . ($n === 1 ? $unit[0] : $unit[1]) . ', ' . $span) . '</summary><ul class="murvc-book-mine">';
+        foreach ($rows as $row) {
+            $line = $row['line'];
+            $item_id = intval($line['item_id']);
+            $time = self::group_label($row['slot'], $row['end']);
+            $out .= '<li class="murvc-book-mine-row" data-item="' . $item_id . '"><span class="murvc-book-mine-when">'
+                . esc_html(TeamOversight_Program_Sessions::date_label((string) $line['date']) . ($time !== '' ? ', ' . $time : '')) . '</span>';
+            if ($show_venue && $row['venue'] !== '') {
+                $venue_name = TeamOversight_Venues::name($row['venue']);
+                if ($venue_name !== '') {
+                    $out .= ' <span class="murvc-book-venue-name">' . esc_html($venue_name) . '</span>';
+                }
+            }
+            if (intval($line['qty']) > 1) {
+                $out .= ' <span class="murvc-book-state">' . esc_html('(' . intval($line['qty']) . ' places)') . '</span>';
+            }
+            if ($swap_open) {
+                $act = isset($facts[$item_id])
+                    ? TeamOversight_Program_Changes::line_actions($key, $facts[$item_id], $setup, $user_id, true, false)
+                    : array('swap' => false, 'reason' => TeamOversight_Program_Changes::ASK_CHANGE_WORDS);
+                if ($act['swap']) {
+                    $out .= ' <span class="murvc-book-mine-act"><a class="murvc-book-change-link" href="'
+                        . esc_url(add_query_arg(self::SWAP_ARG, $item_id, self::page_url()) . '#murvc-book-change') . '">Change</a></span>';
+                } elseif ($act['reason'] !== '') {
+                    $out .= ' <span class="murvc-book-mine-why">' . esc_html($act['reason']) . '</span>';
+                }
+            }
+            $out .= '</li>';
+        }
+        return $out . '</ul></details>';
+    }
+
+    /**
+     * 2.2.0 (spec 4.2): the Change view for one order line (?swap=ITEM), at
+     * the top of the member part: the session booked, the sessions it can
+     * move to (radios carrying the variation id only, "3 left" at
+     * SHOW_LEFT_AT or fewer, the venue when it isn't the booked session's),
+     * Move my booking and a Keep link, then the changes left and when
+     * changes close. A line not on this account reads as a missing one.
+     */
+    private static function render_change_view($key, $item_id, $user_id) {
+        if (!class_exists('TeamOversight_Program_Changes')) {
+            return '';
+        }
+        $view = TeamOversight_Program_Changes::swap_view($key, $item_id, $user_id);
+        $back = self::page_url();
+        $out = '<div class="murvc-book-box murvc-book-change" id="murvc-book-change"><h2>Change a session</h2>';
+        if ($view['problem'] !== '') {
+            return $out . '<p>' . esc_html($view['problem']) . '</p><p><a href="' . esc_url($back) . '">Back to your bookings</a></p></div>';
+        }
+        $row = $view['row'];
+        $from_day = self::day_short((string) $row['date']);
+        $keep = '<a class="murvc-book-keep" href="' . esc_url($back . '#murvc-book-yours') . '">' . esc_html('Keep ' . $from_day) . '</a>';
+        $out .= '<p>' . esc_html('You\'re booked on ' . TeamOversight_Program_Changes::session_words($row) . '.') . '</p>';
+        if (empty($view['targets'])) {
+            return $out . '<p>' . esc_html(TeamOversight_Program_Changes::NO_TARGET_WORDS) . '</p><p>' . $keep . '</p></div>';
+        }
+        $from_venue = TeamOversight_Program_Sessions::session_venue($row, $key);
+        $out .= '<p>' . esc_html('Pick the session you want instead. The price you paid carries over, and your place on ' . $from_day . ' goes back on sale.') . '</p>'
+            . '<form method="post" action="' . esc_url($back) . '">'
+            . '<input type="hidden" name="' . esc_attr(self::ACTION_FIELD) . '" value="swap">'
+            . '<input type="hidden" name="program" value="' . esc_attr($key) . '">'
+            . '<input type="hidden" name="item" value="' . intval($view['item_id']) . '">'
+            . '<input type="hidden" name="from" value="' . intval($view['from']) . '">'
+            . '<input type="hidden" name="' . esc_attr(self::NONCE_FIELD) . '" value="' . esc_attr(wp_create_nonce(self::CHANGE_NONCE_PREFIX . intval($view['item_id']))) . '">'
+            . '<fieldset><legend class="screen-reader-text">' . esc_html('Sessions you can move to') . '</legend><ul class="murvc-book-list">';
+        foreach ($view['targets'] as $target) {
+            $vid = intval($target['id']);
+            $free = intval($target['free']);
+            $venue = TeamOversight_Program_Sessions::session_venue($target, $key);
+            $venue_name = ($venue !== $from_venue && $venue !== '' && class_exists('TeamOversight_Venues')) ? TeamOversight_Venues::name($venue) : '';
+            $out .= '<li class="murvc-book-row"><label><input type="radio" name="to" value="' . $vid . '" required> '
+                . esc_html(TeamOversight_Program_Changes::session_words($target)) . '</label>'
+                . ($venue_name !== '' ? ' <span class="murvc-book-venue-name">' . esc_html($venue_name) . '</span>' : '')
+                . ($free <= self::SHOW_LEFT_AT ? ' ' . self::places_span($free) : '') . '</li>';
+        }
+        $left = intval($view['left']);
+        $out .= '</ul></fieldset>'
+            . '<p class="murvc-book-note">' . esc_html(TeamOversight_Program_Changes::NOT_LISTED_WORDS) . '</p>'
+            . '<p><button type="submit" class="button">Move my booking</button> ' . $keep . '</p></form>'
+            . '<p class="murvc-book-note">' . esc_html(($left > 0
+                ? 'After this change you can change this booking ' . ($left === 1 ? 'once more.' : $left . ' more times.')
+                : 'After this change the booking can\'t be changed again.') . ' ' . $view['deadline_words']) . '</p>';
+        return $out . '</div>';
+    }
+
     /**
      * 1.99.7: the logged-out Book page's sign-in box, first on the page: a
      * large Log in to book button and, where the site has a sign-up page,
@@ -1346,8 +1498,15 @@ class TeamOversight_Program_Booking {
         $view = self::view_args($groups, $max_places, $blocks);
         $url = self::page_url();
         $out = '';
+        // 2.2.0: Your bookings opens when the page comes from a change (the Change view, or a notice after a post).
+        $swap_item = isset($_GET[self::SWAP_ARG]) && is_scalar($_GET[self::SWAP_ARG]) ? absint(wp_unslash((string) $_GET[self::SWAP_ARG])) : 0;
+        $flash = false;
         if (function_exists('wc_print_notices') && WC()->session) {
+            $flash = function_exists('wc_notice_count') && wc_notice_count() > 0;
             $out .= (string) wc_print_notices(true);
+        }
+        if ($swap_item > 0) {
+            $out .= self::render_change_view($key, $swap_item, $user_id);
         }
 
         // This account's own lines (one player per account: keyed on the session).
@@ -1442,20 +1601,16 @@ class TeamOversight_Program_Booking {
             $out .= '<p class="murvc-book-times">' . esc_html($groups[$view['time']]) . '</p>';
         }
 
-        // Already booked, awaiting payment, in the cart.
-        if (!empty($mine['paid'])) {
-            usort($mine['paid'], function ($a, $b) {
-                return strcmp($a['date'], $b['date']);
-            });
-            $n = count($mine['paid']);
-            $first = $mine['paid'][0]['date'];
-            $last = $mine['paid'][$n - 1]['date'];
-            $span = $first === $last ? self::day_month($first) : self::day_month($first) . ' to ' . self::day_month($last);
-            $out .= '<details class="murvc-book-booked"><summary>' . esc_html('Already booked: ' . $n . ' ' . ($n === 1 ? $unit[0] : $unit[1]) . ', ' . $span) . '</summary><ul>';
-            foreach ($mine['paid'] as $line) {
-                $out .= '<li>' . esc_html(TeamOversight_Program_Sessions::date_label($line['date']) . ($line['qty'] > 1 ? ' (' . $line['qty'] . ' places)' : '')) . '</li>';
+        // Your bookings (2.2.0, spec 4.1), awaiting payment, in the cart.
+        $today = current_time('Y-m-d');
+        $coming = array();
+        foreach ($mine['paid'] as $line) {
+            if ((string) $line['date'] !== '' && $line['date'] >= $today) {
+                $coming[] = $line;
             }
-            $out .= '</ul></details>';
+        }
+        if (!empty($coming)) {
+            $out .= self::your_bookings($key, $setup, $coming, $unit, $user_id, $flash || $swap_item > 0);
             // 2.1.0: while the club calendar is on and its page is set, one line under the bookings.
             if (class_exists('TeamOversight_Calendar') && method_exists('TeamOversight_Calendar', 'on') && method_exists('TeamOversight_Calendar', 'page_url')
                 && TeamOversight_Calendar::on()) {
@@ -1702,6 +1857,12 @@ class TeamOversight_Program_Booking {
         .murvc-book-box li { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; padding: 6px 0; border-bottom: 1px solid #f0f0f1; }
         .murvc-book-box form { margin: 0; }
         .murvc-book-box .murvc-book-nudge { color: #1a7a2e; font-weight: 600; }
+        .murvc-book .murvc-book-mine { list-style: none; margin: 8px 0; padding: 0; }
+        .murvc-book .murvc-book-mine-row { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--mb-line); margin: 0; }
+        .murvc-book .murvc-book-mine-act, .murvc-book .murvc-book-mine-why { margin-left: auto; }
+        .murvc-book .murvc-book-mine-why { color: var(--mb-muted); font-size: 0.92em; }
+        .murvc-book .murvc-book-change h2 { margin-top: 0; }
+        .murvc-book .murvc-book-change .murvc-book-keep { margin-left: 10px; }
         </style>';
     }
 
@@ -1808,12 +1969,16 @@ class TeamOversight_Program_Booking {
      */
     public static function process_post(array $post, $user_id) {
         $out = array('handled' => false, 'ok' => false, 'added' => 0, 'skipped' => array(), 'message' => '', 'redirect' => '');
-        $action = isset($post[self::ACTION_FIELD]) && is_scalar($post[self::ACTION_FIELD]) ? sanitize_key((string) $post[self::ACTION_FIELD]) : '';
-        if ($action !== 'add' && $action !== 'remove') {
+        $action = isset($post[self::ACTION_FIELD]) && is_scalar($post[self::ACTION_FIELD]) ? sanitize_key((string) wp_unslash((string) $post[self::ACTION_FIELD])) : '';
+        if (!in_array($action, array('add', 'remove', 'swap', 'cancel'), true)) {
             return $out;
         }
         $out['handled'] = true;
         $out['redirect'] = self::page_url();
+        // 2.2.0 (spec 4.4): a member's change or cancel of a booked session needs no cart.
+        if ($action === 'swap' || $action === 'cancel') {
+            return array_merge($out, self::process_change($action, $post, intval($user_id)));
+        }
         $key = isset($post['program']) && is_scalar($post['program']) ? sanitize_key((string) $post['program']) : '';
         $user_id = intval($user_id);
         $cart = self::cart();
@@ -1840,6 +2005,53 @@ class TeamOversight_Program_Booking {
     /** A posted scalar, unslashed and trimmed ('' when missing). */
     private static function posted(array $post, $name) {
         return isset($post[$name]) && is_scalar($post[$name]) ? trim((string) wp_unslash((string) $post[$name])) : '';
+    }
+
+    /**
+     * 2.2.0 (spec 4.4): a member's Change post (`swap`) from the Change
+     * view: program, item (the order line), from (the session the view
+     * showed), to (the session picked) and the nonce
+     * murvc_book_change_ITEM. Through TeamOversight_Program_Changes::
+     * swap_line(); the outcome as a WooCommerce notice; back to the Change
+     * view when the picked session can't take it (the list drawn again),
+     * else to Your bookings. `cancel` is refused until the Cancel view is
+     * built (stage 3). Returns array(ok, message, redirect, state,
+     * change_id).
+     */
+    private static function process_change($action, array $post, $user_id) {
+        $result = array('ok' => false, 'message' => '', 'redirect' => self::page_url(), 'state' => '', 'change_id' => 0);
+        $item_id = absint(self::posted($post, 'item'));
+        $key = sanitize_key(self::posted($post, 'program'));
+        $notice = function ($message, $type) {
+            if (self::cart() && function_exists('wc_add_notice') && WC()->session) {
+                wc_add_notice(esc_html($message), $type);
+            }
+        };
+        if ($action !== 'swap' || !class_exists('TeamOversight_Program_Changes')) {
+            $result['message'] = 'Members can\'t change bookings for this program right now.';
+            $notice($result['message'], 'error');
+            return $result;
+        }
+        if (!wp_verify_nonce(self::posted($post, self::NONCE_FIELD), self::CHANGE_NONCE_PREFIX . $item_id)) {
+            $result['message'] = 'This page has expired. Reload it and try again.';
+            $notice($result['message'], 'error');
+            return $result;
+        }
+        if ($user_id <= 0 || get_current_user_id() !== $user_id) {
+            $result['message'] = 'Log in to change a booking.';
+            $notice($result['message'], 'error');
+            return $result;
+        }
+        $answer = TeamOversight_Program_Changes::swap_line($key, $item_id, absint(self::posted($post, 'from')), absint(self::posted($post, 'to')), $user_id);
+        $result['ok'] = !empty($answer['ok']);
+        $result['message'] = (string) $answer['message'];
+        $result['state'] = (string) $answer['state'];
+        $result['change_id'] = intval($answer['change_id']);
+        if ($answer['back'] === 'view' && $item_id > 0) {
+            $result['redirect'] = add_query_arg(self::SWAP_ARG, $item_id, self::page_url()) . '#murvc-book-change';
+        }
+        $notice($result['message'], $result['ok'] ? 'success' : 'error');
+        return $result;
     }
 
     /**

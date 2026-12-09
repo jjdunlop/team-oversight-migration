@@ -636,6 +636,25 @@ class TeamOversight_Program_Sessions {
     }
 
     /**
+     * 2.2.0 (spec 3.2): the change deadline in words, for members. The
+     * deadline is the earlier of the booking cut-off and change_hours before
+     * the start, so the hours named are the larger of change_hours and a
+     * `before` cut-off's close_hours; with none, changes close at the start
+     * (a `day` or `end` cut-off is never later than that for a change).
+     */
+    public static function change_words(array $setup) {
+        $hours = isset($setup['change_hours']) ? max(0, intval($setup['change_hours'])) : 24;
+        $close_at = (isset($setup['close_at']) && in_array($setup['close_at'], array('before', 'start', 'end', 'day'), true)) ? $setup['close_at'] : 'day';
+        if ($close_at === 'before') {
+            $hours = max($hours, isset($setup['close_hours']) ? max(0, intval($setup['close_hours'])) : 0);
+        }
+        if ($hours > 0) {
+            return 'Changes close ' . $hours . ' hour' . ($hours === 1 ? '' : 's') . ' before the session.';
+        }
+        return 'Changes close when the session starts.';
+    }
+
+    /**
      * Every order line of a product that names a variation, from the order
      * item tables and wc_order_stats (storage-agnostic, the roll's own
      * source). Orders only (parent_id 0), any status unless $statuses is
@@ -1541,6 +1560,43 @@ class TeamOversight_Program_Sessions {
         return ($variation && $variation->is_type('variation')) ? $variation : null;
     }
 
+    /**
+     * 2.2.0 (spec 4.7 F): take $qty places of one session, the guard
+     * change_places() used to hold. Read the variation fresh; refuse when
+     * its stock less the places held by checkouts in progress
+     * (wc_get_held_stock_quantity()) is short; else decrease the stock
+     * through wc_update_product_stock(). A checkout reserves and takes stock
+     * without our locks, so one that ran between the check and the decrease
+     * could leave fewer places than it holds (or below 0): read again and,
+     * if so, put the places back and refuse. Returns array(ok, held, free):
+     * on a refusal the places held and free when it was refused, so the
+     * caller can word it. The caller holds the product's session lock.
+     */
+    public static function take_places($variation_id, $qty) {
+        $qty = intval($qty);
+        $variation = self::fresh_variation(intval($variation_id));
+        if (!$variation || $qty < 1) {
+            return array('ok' => false, 'held' => 0, 'free' => 0);
+        }
+        $stock = intval($variation->get_stock_quantity());
+        $held = function_exists('wc_get_held_stock_quantity') ? intval(wc_get_held_stock_quantity($variation)) : 0;
+        $free = max(0, $stock - $held);
+        if ($qty > $free) {
+            return array('ok' => false, 'held' => $held, 'free' => $free);
+        }
+        wc_update_product_stock($variation, $qty, 'decrease');
+        $after = self::fresh_variation(intval($variation_id));
+        if ($after) {
+            $stock_now = intval($after->get_stock_quantity());
+            $held_now = function_exists('wc_get_held_stock_quantity') ? intval(wc_get_held_stock_quantity($after)) : 0;
+            if ($stock_now < max(0, $held_now)) {
+                wc_update_product_stock($after, $qty, 'increase');
+                return array('ok' => false, 'held' => $held_now, 'free' => max(0, $stock_now + $qty - $held_now));
+            }
+        }
+        return array('ok' => true, 'held' => $held, 'free' => $free);
+    }
+
     /** Close (design 4.3, D7): private, state closed; bookings stay on the roll. */
     public static function close_session($key, $variation_id, $user_id) {
         return self::with_session($key, $variation_id, $user_id, function ($row) use ($key) {
@@ -1733,25 +1789,10 @@ class TeamOversight_Program_Sessions {
             if ($places > $capacity) {
                 wc_update_product_stock($variation, $places - $capacity, 'increase');
             } else {
-                $down = $capacity - $places;
-                $stock = intval($variation->get_stock_quantity());
-                $held = function_exists('wc_get_held_stock_quantity') ? intval(wc_get_held_stock_quantity($variation)) : 0;
-                $free = max(0, $stock - $held);
-                if ($down > $free) {
-                    return $too_far($held, $free);
-                }
-                wc_update_product_stock($variation, $down, 'decrease');
-                // A checkout reserves and takes stock without this lock, so one that ran between the
-                // check and the decrease could leave fewer places than it holds (or below 0): read
-                // again and, if so, put the places back and refuse.
-                $after = self::fresh_variation($row['id']);
-                if ($after) {
-                    $stock_now = intval($after->get_stock_quantity());
-                    $held_now = function_exists('wc_get_held_stock_quantity') ? intval(wc_get_held_stock_quantity($after)) : 0;
-                    if ($stock_now < max(0, $held_now)) {
-                        wc_update_product_stock($after, $down, 'increase');
-                        return $too_far($held_now, max(0, $stock_now + $down - $held_now));
-                    }
+                // 2.2.0: the guard lives in take_places(), which a member's change uses too.
+                $take = self::take_places($row['id'], $capacity - $places);
+                if (empty($take['ok'])) {
+                    return $too_far($take['held'], $take['free']);
                 }
             }
             $variation = self::fresh_variation($row['id']);

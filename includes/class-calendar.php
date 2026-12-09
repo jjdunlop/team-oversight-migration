@@ -1635,10 +1635,38 @@ class TeamOversight_Calendar {
         } else {
             $html .= '<p class="murvc-cal-muted murvc-cal-off">' . esc_html(self::OFF_MEMBER_WORDS) . '</p>';
         }
+        $html .= self::program_lines_card($uid);
         $html .= '<div class="murvc-cal-card murvc-cal-reminders"><h2>Reminders</h2>' . self::member_form_open($uid, 'reminders')
             . '<p class="murvc-cal-check"><label><input type="checkbox" class="murvc-cal-tick" name="reminders" value="1"' . (self::reminders_off($uid) ? '' : ' checked') . '> <span>' . esc_html(self::REMINDER_WORDS) . '</span></label></p>'
             . '<p><button type="submit" class="murvc-cal-btn">Save</button></p></form></div>';
         return $html . $last . '</div>';
+    }
+
+    /**
+     * 2.2.0 (spec 4.1): before Reminders, one line per Club Program where
+     * the account has a paid session from today on and a member change is
+     * open to it, linking to that program's Book page and naming only the
+     * open actions (TeamOversight_Program_Changes::calendar_lines()); ''
+     * when there is none. Never an action itself.
+     */
+    private static function program_lines_card($uid) {
+        if (!class_exists('TeamOversight_Program_Changes') || !method_exists('TeamOversight_Program_Changes', 'calendar_lines')) {
+            return '';
+        }
+        try {
+            $lines = TeamOversight_Program_Changes::calendar_lines(intval($uid));
+        } catch (Throwable $e) {
+            return '';
+        }
+        if (empty($lines)) {
+            return '';
+        }
+        $html = '<div class="murvc-cal-card murvc-cal-programs"><h2>' . esc_html('Your sessions') . '</h2>';
+        foreach ($lines as $line) {
+            $html .= '<p>' . esc_html($line['name'] . ': ' . $line['what'] . ' a session on its ')
+                . '<a href="' . esc_url($line['url']) . '">Book page</a>.</p>';
+        }
+        return $html . '</div>';
     }
 
     /**

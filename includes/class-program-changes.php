@@ -29,6 +29,16 @@
  *   TeamOversight_Memberships::follow_order(); a failure is an alert line
  *   and never undoes the change.
  *
+ * Stage 2 (Change) adds: the readers of the rules (read_lines(),
+ * source_problem() for 3.3, target_problem() and price_ok() for 3.4 and
+ * 3.5, change_deadline_ts(), swap_targets(), line_actions() for Your
+ * bookings, swap_view() for the Change view, calendar_lines() for the My
+ * calendar page) and the writer swap_line(): a member moves one booked line
+ * to another session of the same product at the same price. A change moves
+ * the line, never its money; stock only through take_places() and
+ * wc_update_product_stock(); the order lock first, then the product's
+ * session lock; the grant only through grant_check().
+ *
  * No name or email is ever written to the journal, a log line or a refund
  * reason: order, line, change and session numbers and dates only.
  */
@@ -80,6 +90,29 @@ class TeamOversight_Program_Changes {
     const GUARD_SETTLING_WORDS = 'A member\'s cancel on this order is still settling. Try again in 15 minutes.';
     const GUARD_UNREAD_WORDS = 'The order couldn\'t be read just now, so nothing was refunded. Reload the order and try again.';
     const GUARD_MARKER_WORDS = 'This refund names a member\'s cancel it doesn\'t belong to, so nothing was refunded. Reload the order.';
+
+    /** Stage 2, Change: the member's words (spec 3.1, 3.3 to 3.5, 4.1, 4.2, 4.5, 4.7, 5.6, 5.7). */
+    const SWITCH_OFF_WORDS = 'Members can\'t change bookings for this program right now.';
+    const NOT_YOURS_WORDS = 'That booking isn\'t on this account.';
+    const STALE_WORDS = 'This booking changed since you opened the page. Check Your bookings.';
+    const LINE_BUSY_WORDS = 'Another change on this booking is going through. Try again in a minute.';
+    const ORDER_BUSY_ROW_WORDS = 'Another change on this order is going through. Try again in a minute.';
+    const ASK_CHANGE_WORDS = 'Ask the committee to change this one';
+    const ASK_CANCEL_WORDS = 'Ask the committee to cancel this one';
+    const CLOSED_ROW_WORDS = 'Changes closed';
+    const CLAIMED_WORDS = 'This change is already being made. Reload the page in a minute.';
+    const ORDER_LOCK_WORDS = 'Someone is changing this booking right now. Try again in a minute.';
+    const SESSION_LOCK_WORDS = 'The sessions are being changed right now. Try again in a minute.';
+    const FILLED_WORDS = 'That session has just filled.';
+    const PRICE_WORDS = 'That session is a different price, so your booking can\'t move there. Cancel this one and book it instead.';
+    const TARGET_CANCELLED_WORDS = 'That session has been cancelled.';
+    const CLUB_CANCELLED_WORDS = 'The club cancelled this session, so it can\'t be changed here. The committee handles refunds for cancelled sessions.';
+    const UNDONE_WORDS = 'That didn\'t work, and your booking is as it was.';
+    const PART_WAY_WORDS = 'Something went wrong part way. The committee has been told.';
+    const NO_TARGET_WORDS = 'No other session can take this booking right now.';
+    const NOT_LISTED_WORDS = 'Full, closed and differently priced sessions aren\'t listed.';
+    /** The refusal codes that send the member back to the Change view (the list drawn again); every other goes to Your bookings. */
+    const VIEW_CODES = array('target_gone', 'target_same', 'target_cancelled', 'target_closed', 'target_started', 'target_held', 'target_in_cart', 'target_full', 'price');
 
     /**
      * Seconds a committee refund waits for the order lock. A static so a
@@ -221,6 +254,998 @@ class TeamOversight_Program_Changes {
             return true;
         }
         return $mode === 'admins' && user_can($user_id, 'manage_options');
+    }
+
+    // ------------------------------------------------------------------
+    // Change (stage 2): the readers (spec 3.2 to 3.5, 4.1, 4.2)
+    // ------------------------------------------------------------------
+
+    /**
+     * Spec 3.2: when changes to a session close, as a timestamp: the earlier
+     * of its booking cut-off (cutoff_ts()) and change_hours before its start
+     * (start_ts()), so never after the start whatever close_at says. 0 when
+     * either can't be read, so the line is refused. $row: a children() row
+     * (date, slot, and end or time_label).
+     */
+    public static function change_deadline_ts(array $setup, array $row) {
+        $date = isset($row['date']) ? (string) $row['date'] : '';
+        $slot = isset($row['slot']) ? (string) $row['slot'] : '';
+        $cut = TeamOversight_Program_Sessions::cutoff_ts($setup, $date, $slot, TeamOversight_Program_Sessions::session_end($row));
+        $start = TeamOversight_Program_Sessions::start_ts($date, $slot);
+        if ($cut <= 0 || $start <= 0) {
+            return 0;
+        }
+        $hours = isset($setup['change_hours']) ? max(0, intval($setup['change_hours'])) : 24;
+        return min($cut, $start - $hours * HOUR_IN_SECONDS);
+    }
+
+    /** The moves a line carries in _murvc_swaps, oldest first (array() when none). */
+    public static function swaps_of($item) {
+        if (!is_object($item) || !method_exists($item, 'get_meta')) {
+            return array();
+        }
+        $swaps = $item->get_meta(self::SWAPS_META, true);
+        return is_array($swaps) ? array_values($swaps) : array();
+    }
+
+    /** Spec 3.8: how many times a line has been moved (its _murvc_swaps entries). */
+    public static function swap_count($item) {
+        return count(self::swaps_of($item));
+    }
+
+    /**
+     * The facts of order lines for the rules of 3.3 to 3.5, read in bulk:
+     * item id => facts; an id that isn't a product line of a shop order is
+     * left out. Each: item_id, order_id, order, item, customer, status,
+     * product_id, variation_id, qty, reduced (_reduced_stock), manages (the
+     * session manages its own stock), kids (children() of the line's
+     * product), row (the line's session there, or null), full_cents (the
+     * line's _murvc_full_price in cents, null when unreadable), swaps,
+     * refund (refunds_for_items()' entry or null), ticked, journal (the
+     * line's rows, oldest first). $fresh (inside the locks, spec 4.7 E): the
+     * order, its items and the sessions read past every cache. children(),
+     * the refunds, the ticks and the journal are always direct queries.
+     */
+    public static function read_lines(array $item_ids, $fresh = false) {
+        global $wpdb;
+        $ids = array_values(array_unique(array_filter(array_map('intval', $item_ids), function ($id) {
+            return $id > 0;
+        })));
+        $out = array();
+        if (empty($ids) || !function_exists('wc_get_order') || !function_exists('wc_get_order_id_by_order_item_id')
+            || !class_exists('TeamOversight_Program_Sessions') || !class_exists('TeamOversight_Program_Booking')) {
+            return $out;
+        }
+        $kids = array();
+        $variations = array();
+        foreach ($ids as $item_id) {
+            $order_id = intval(wc_get_order_id_by_order_item_id($item_id));
+            if ($order_id <= 0) {
+                continue;
+            }
+            if ($fresh) {
+                wp_cache_delete('item-' . $item_id, 'order-items');
+                if (class_exists('WC_Cache_Helper') && method_exists('WC_Cache_Helper', 'invalidate_cache_group')) {
+                    WC_Cache_Helper::invalidate_cache_group('object_' . $item_id);
+                }
+                $order = self::fresh_order($order_id);
+            } else {
+                $order = wc_get_order($order_id);
+            }
+            if (!($order instanceof WC_Order) || $order->get_type() !== 'shop_order') {
+                continue;
+            }
+            $item = $order->get_item($item_id);
+            if (!($item instanceof WC_Order_Item_Product)) {
+                continue;
+            }
+            $pid = intval($item->get_product_id());
+            $vid = intval($item->get_variation_id());
+            if (!array_key_exists($pid, $kids)) {
+                $kids[$pid] = $pid > 0 ? TeamOversight_Program_Sessions::children($pid) : array();
+            }
+            if ($vid > 0 && !array_key_exists($vid, $variations)) {
+                if ($fresh) {
+                    clean_post_cache($vid);
+                }
+                $variations[$vid] = wc_get_product($vid);
+            }
+            $variation = $vid > 0 ? $variations[$vid] : null;
+            $full = $item->get_meta(TeamOversight_Program_Booking::META_FULL, true);
+            $out[$item_id] = array(
+                'item_id' => $item_id,
+                'order_id' => $order_id,
+                'order' => $order,
+                'item' => $item,
+                'customer' => intval($order->get_customer_id()),
+                'status' => (string) $order->get_status(),
+                'product_id' => $pid,
+                'variation_id' => $vid,
+                'qty' => intval($item->get_quantity()),
+                'reduced' => intval($item->get_meta('_reduced_stock', true)),
+                'manages' => ($variation instanceof WC_Product) && $variation->is_type('variation') && $variation->get_manage_stock('edit') === true,
+                'kids' => $kids[$pid],
+                'row' => ($vid > 0 && isset($kids[$pid][$vid])) ? $kids[$pid][$vid] : null,
+                'full_cents' => is_scalar($full) ? TeamOversight_Program_Setup::money_cents(trim((string) $full)) : null,
+                'swaps' => self::swaps_of($item),
+                'refund' => null,
+                'ticked' => false,
+                'journal' => array(),
+            );
+        }
+        if (empty($out)) {
+            return $out;
+        }
+        $found = array_keys($out);
+        $in = implode(',', array_map('intval', $found));
+        foreach (TeamOversight_Programs::refunds_for_items($found) as $item_id => $refund) {
+            if (isset($out[$item_id])) {
+                $out[$item_id]['refund'] = $refund;
+            }
+        }
+        $ticks = $wpdb->prefix . 'team_program_line_ticks';
+        if ((string) $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($ticks))) === $ticks) {
+            foreach ((array) $wpdb->get_col("SELECT order_item_id FROM {$ticks} WHERE order_item_id IN ({$in})") as $item_id) {
+                if (isset($out[intval($item_id)])) {
+                    $out[intval($item_id)]['ticked'] = true;
+                }
+            }
+        }
+        if (self::table_exists()) {
+            foreach ((array) $wpdb->get_results('SELECT * FROM ' . self::table() . " WHERE order_item_id IN ({$in}) ORDER BY id", ARRAY_A) as $row) {
+                $item_id = intval($row['order_item_id']);
+                if (isset($out[$item_id])) {
+                    $out[$item_id]['journal'][] = $row;
+                }
+            }
+        }
+        return $out;
+    }
+
+    /** One line's facts (read_lines() of one id), or null when it isn't a product line of a shop order. */
+    public static function line_facts($item_id, $fresh = false) {
+        $lines = self::read_lines(array(intval($item_id)), $fresh);
+        return isset($lines[intval($item_id)]) ? $lines[intval($item_id)] : null;
+    }
+
+    /**
+     * Spec 3.3: the first rule the booked line fails for this account and
+     * action ('swap' or 'cancel'), as a code, or '' when it passes. $f:
+     * read_lines()' facts; $own: this request's own claim (its row never
+     * blocks). Cancel's money rules (3.6) are not here.
+     */
+    public static function source_problem($key, $f, array $setup, $user_id, $action = 'swap', $own = 0, $now = null) {
+        $now = $now === null ? time() : intval($now);
+        $user_id = intval($user_id);
+        if (!is_array($f) || !($f['item'] instanceof WC_Order_Item_Product) || $user_id <= 0 || intval($f['customer']) !== $user_id) {
+            return 'not_yours';
+        }
+        $entry = TeamOversight_Program_Sessions::program_of_product(intval($f['product_id']));
+        if ($entry === null || (string) $entry['key'] !== (string) $key) {
+            return 'other_program';
+        }
+        if (!in_array($f['status'], array('processing', 'completed'), true)) {
+            return 'not_paid';
+        }
+        if (TeamOversight_Program_Booking::line_role(intval($f['product_id'])) !== 'book') {
+            return 'not_current';
+        }
+        $row = $f['row'];
+        if (!is_array($row) || (string) $row['date'] === '' || $row['status'] === 'trash') {
+            return 'no_session';
+        }
+        if ($row['state'] === 'cancelled') {
+            return 'club_cancelled';
+        }
+        $deadline = self::change_deadline_ts($setup, $row);
+        if ($deadline <= 0 || $now >= $deadline) {
+            return 'deadline';
+        }
+        if ($action === 'swap') {
+            $limit = isset($setup['swap_limit']) ? max(0, intval($setup['swap_limit'])) : 3;
+            $count = count($f['swaps']);
+            if ($count >= $limit) {
+                return $count > 0 ? 'limit' : 'no_changes';
+            }
+        }
+        // Rule 9: the line's money settled (a `failed` row moved no money, so it never blocks a change).
+        foreach ($f['journal'] as $j) {
+            if (intval($own) > 0 && intval($j['id']) === intval($own)) {
+                continue;
+            }
+            if ($j['state'] === 'claimed' || $j['state'] === 'refunding') {
+                return 'going_through';
+            }
+        }
+        foreach ($f['journal'] as $j) {
+            if (in_array($j['state'], array('unknown', 'unrecorded'), true) && ($j['handled_ts'] === null || $j['handled_ts'] === '')) {
+                return 'unsettled';
+            }
+        }
+        if (intval($f['qty']) !== 1) {
+            return 'qty';
+        }
+        if (!empty($f['ticked'])) {
+            return 'ticked';
+        }
+        if (intval($f['reduced']) !== intval($f['qty']) || empty($f['manages'])) {
+            return 'stock';
+        }
+        if ($action === 'swap' && $f['refund'] !== null) {
+            return 'refunded';
+        }
+        return '';
+    }
+
+    /** What a target check reads once per request: the account's sessions (paid or awaiting payment) and its cart's, by variation id. */
+    public static function target_context($key, $user_id) {
+        $held = array();
+        foreach (TeamOversight_Program_Booking::account_lines((string) $key, intval($user_id)) as $line) {
+            $held[intval($line['variation_id'])] = true;
+        }
+        $cart = array();
+        foreach (TeamOversight_Program_Booking::cart_lines((string) $key) as $line) {
+            $cart[intval($line['variation_id'])] = true;
+        }
+        return array('held' => $held, 'cart' => $cart);
+    }
+
+    /**
+     * Spec 3.4: the first rule a target session fails for this line, as a
+     * code, or '' when the line can move there. The posted id is never
+     * trusted: it must be a child of the line's own product. $ctx:
+     * target_context().
+     */
+    public static function target_problem($key, array $f, $to, array $setup, array $ctx, $now = null) {
+        $now = $now === null ? time() : intval($now);
+        $to = intval($to);
+        if ($to <= 0 || !isset($f['kids'][$to])) {
+            return 'target_gone';
+        }
+        if ($to === intval($f['variation_id'])) {
+            return 'target_same';
+        }
+        $t = $f['kids'][$to];
+        if ((string) $t['date'] === '' || $t['status'] === 'trash') {
+            return 'target_gone';
+        }
+        if ($t['state'] === 'cancelled') {
+            return 'target_cancelled';
+        }
+        if ($t['state'] !== '' || $t['status'] !== 'publish') {
+            return 'target_closed';
+        }
+        $start = TeamOversight_Program_Sessions::start_ts((string) $t['date'], (string) $t['slot']);
+        if ($start <= 0) {
+            return 'target_closed';
+        }
+        if ($start <= $now) {
+            return 'target_started';
+        }
+        $variation = wc_get_product($to);
+        if (!($variation instanceof WC_Product) || !$variation->is_type('variation') || !$variation->is_purchasable()) {
+            return 'target_closed';
+        }
+        if (isset($ctx['held'][$to])) {
+            return 'target_held';
+        }
+        if (isset($ctx['cart'][$to])) {
+            return 'target_in_cart';
+        }
+        if ($variation->get_manage_stock('edit') !== true) {
+            return 'target_gone';
+        }
+        if (TeamOversight_Program_Booking::free_places($variation) < 1) {
+            return 'target_full';
+        }
+        if (!self::price_ok($f, $t, $variation, $setup)) {
+            return 'price';
+        }
+        return '';
+    }
+
+    /**
+     * Spec 3.5 (decision 3 B): L, the line's _murvc_full_price, and T, the
+     * target's full_cents(). Allowed when T equals L; also when L is one of
+     * the program's stored prices (the setup's `prices`, in cents) and the
+     * line's session and the target both follow the standard price now and
+     * the target isn't on sale.
+     */
+    public static function price_ok(array $f, array $target_row, $target_variation, array $setup) {
+        $line = $f['full_cents'];
+        if ($line === null || !($target_variation instanceof WC_Product)) {
+            return false;
+        }
+        if (TeamOversight_Program_Booking::full_cents($target_variation) === intval($line)) {
+            return true;
+        }
+        $prices = array();
+        foreach ((isset($setup['prices']) && is_array($setup['prices'])) ? $setup['prices'] : array() as $price) {
+            $cents = is_scalar($price) ? TeamOversight_Program_Setup::money_cents(trim((string) $price)) : null;
+            if ($cents !== null) {
+                $prices[] = $cents;
+            }
+        }
+        if (!in_array(intval($line), $prices, true)) {
+            return false;
+        }
+        if (!is_array($f['row']) || !empty($f['row']['own_price']) || !empty($target_row['own_price'])) {
+            return false;
+        }
+        return !$target_variation->is_on_sale('edit');
+    }
+
+    /**
+     * Spec 3.4 and 4.2: the sessions this line can move to (every rule
+     * passed), by date then start: children() rows with end and free (the
+     * places a booker can take).
+     */
+    public static function swap_targets($key, array $f, array $setup, $user_id, $now = null) {
+        $ctx = self::target_context($key, $user_id);
+        $today = current_time('Y-m-d');
+        $out = array();
+        foreach ($f['kids'] as $vid => $row) {
+            if ((string) $row['date'] === '' || $row['date'] < $today || $row['status'] !== 'publish' || $row['state'] !== '') {
+                continue;
+            }
+            if (self::target_problem($key, $f, intval($vid), $setup, $ctx, $now) !== '') {
+                continue;
+            }
+            $row['end'] = TeamOversight_Program_Sessions::session_end($row);
+            $row['free'] = TeamOversight_Program_Booking::free_places(intval($vid));
+            $out[] = $row;
+        }
+        usort($out, function ($a, $b) {
+            $c = strcmp($a['date'], $b['date']);
+            if ($c !== 0) {
+                return $c;
+            }
+            $c = strcmp((string) $a['slot'], (string) $b['slot']);
+            return $c !== 0 ? $c : strcmp((string) $a['end'], (string) $b['end']);
+        });
+        return $out;
+    }
+
+    /**
+     * Spec 4.1: what a Your bookings row offers. array(swap, reason): swap
+     * true draws the Change link; else, while an action is open to the
+     * account, one short reason (Changes closed, Changed 3 times, the going
+     * through words, else Ask the committee to change this one); with no
+     * action open, nothing at all. $cancel_open: stage 3 adds the Cancel
+     * link and its money rules; until then callers pass false.
+     */
+    public static function line_actions($key, array $f, array $setup, $user_id, $swap_open, $cancel_open = false) {
+        if (!$swap_open && !$cancel_open) {
+            return array('swap' => false, 'reason' => '');
+        }
+        $code = self::source_problem($key, $f, $setup, $user_id, $swap_open ? 'swap' : 'cancel');
+        if ($swap_open && $code === '') {
+            return array('swap' => true, 'reason' => '');
+        }
+        if ($code === 'deadline') {
+            return array('swap' => false, 'reason' => self::CLOSED_ROW_WORDS);
+        }
+        if ($code === 'limit') {
+            $n = count($f['swaps']);
+            return array('swap' => false, 'reason' => 'Changed ' . ($n === 1 ? 'once' : $n . ' times'));
+        }
+        if ($code === 'going_through') {
+            return array('swap' => false, 'reason' => self::LINE_BUSY_WORDS);
+        }
+        return array('swap' => false, 'reason' => $swap_open ? self::ASK_CHANGE_WORDS : self::ASK_CANCEL_WORDS);
+    }
+
+    /** A refusal code in the member's words (the post's notice and the Change view). */
+    public static function problem_words($code, array $setup = array(), $count = 0) {
+        switch ((string) $code) {
+            case 'switch_off':
+                return self::SWITCH_OFF_WORDS;
+            case 'not_yours':
+                return self::NOT_YOURS_WORDS;
+            case 'stale_from':
+                return self::STALE_WORDS;
+            case 'other_program':
+                return 'That booking isn\'t for this program.';
+            case 'club_cancelled':
+                return self::CLUB_CANCELLED_WORDS;
+            case 'deadline':
+                return 'Changes to that session have closed.';
+            case 'limit':
+                $n = max(1, intval($count));
+                return 'This booking has been changed ' . ($n === 1 ? 'once' : $n . ' times') . ', so it can\'t be changed again.';
+            case 'going_through':
+                return self::LINE_BUSY_WORDS;
+            case 'target_full':
+                return self::FILLED_WORDS;
+            case 'target_cancelled':
+                return self::TARGET_CANCELLED_WORDS;
+            case 'target_started':
+                return 'That session has already started.';
+            case 'target_closed':
+                return 'That session isn\'t taking bookings.';
+            case 'target_same':
+                return 'That\'s the session you\'re booked on.';
+            case 'target_held':
+                return 'You already have that session, booked or awaiting payment.';
+            case 'target_in_cart':
+                return 'That session is in your cart. Remove it from your cart first.';
+            case 'target_gone':
+                return 'That session can\'t take this booking. Pick another.';
+            case 'price':
+                return self::PRICE_WORDS;
+        }
+        return self::ASK_CHANGE_WORDS . '.';
+    }
+
+    /**
+     * Spec 4.2: what the Change view draws for one line. array(problem
+     * (words, '' when the view can draw), from, row (the line's session,
+     * with end), targets (swap_targets()), left (changes left after this
+     * one), deadline_words).
+     */
+    public static function swap_view($key, $item_id, $user_id) {
+        $out = array('problem' => '', 'item_id' => intval($item_id), 'from' => 0, 'row' => null, 'targets' => array(), 'left' => 0, 'deadline_words' => '');
+        $key = (string) $key;
+        $user_id = intval($user_id);
+        if (!self::table_exists() || !self::open_to($key, 'swap', $user_id) || !TeamOversight_Program_Booking::bookable($key) || !TeamOversight_Program_Sessions::selling($key)) {
+            $out['problem'] = self::SWITCH_OFF_WORDS;
+            return $out;
+        }
+        $setup = TeamOversight_Program_Setup::get($key);
+        $f = self::line_facts($item_id);
+        $code = self::source_problem($key, $f, $setup, $user_id, 'swap');
+        if ($code !== '') {
+            $out['problem'] = self::problem_words($code, $setup, is_array($f) ? count($f['swaps']) : 0);
+            return $out;
+        }
+        $row = $f['row'];
+        $row['end'] = TeamOversight_Program_Sessions::session_end($row);
+        $limit = isset($setup['swap_limit']) ? max(0, intval($setup['swap_limit'])) : 3;
+        $out['from'] = intval($f['variation_id']);
+        $out['row'] = $row;
+        $out['targets'] = self::swap_targets($key, $f, $setup, $user_id);
+        $out['left'] = max(0, $limit - count($f['swaps']) - 1);
+        $out['deadline_words'] = TeamOversight_Program_Sessions::change_words($setup);
+        return $out;
+    }
+
+    /**
+     * Spec 4.1: the My calendar page's lines, one per program where the
+     * account has a paid session from today on and at least one action is
+     * open to it: array(program, name, what, url, text), text such as
+     * "Mixed Development: change a session on its Book page.", naming only
+     * the open actions. None for a program whose Book page isn't published.
+     */
+    public static function calendar_lines($user_id) {
+        $uid = intval($user_id);
+        $out = array();
+        if ($uid <= 0 || !class_exists('TeamOversight_Programs') || !class_exists('TeamOversight_Program_Booking')
+            || !class_exists('TeamOversight_Program_Sessions') || !class_exists('TeamOversight_Program_Calendar')) {
+            return $out;
+        }
+        $today = current_time('Y-m-d');
+        $programs = TeamOversight_Programs::get_programs();
+        foreach (is_array($programs) ? $programs : array() as $key => $program) {
+            $key = (string) $key;
+            $swap = self::open_to($key, 'swap', $uid);
+            $cancel = self::open_to($key, 'cancel', $uid);
+            if (!$swap && !$cancel) {
+                continue;
+            }
+            if (!TeamOversight_Program_Booking::bookable($key) || !TeamOversight_Program_Sessions::selling($key)) {
+                continue;
+            }
+            $url = (string) TeamOversight_Program_Calendar::book_url($key);
+            $current = TeamOversight_Program_Sessions::target_product($key, 'current');
+            if ($url === '' || $current <= 0) {
+                continue;
+            }
+            $has = false;
+            foreach (TeamOversight_Program_Booking::account_lines($key, $uid, array($current)) as $line) {
+                if ($line['state'] === 'paid' && intval($line['qty']) > 0 && (string) $line['date'] !== '' && $line['date'] >= $today) {
+                    $has = true;
+                    break;
+                }
+            }
+            if (!$has) {
+                continue;
+            }
+            $what = $swap && $cancel ? 'change or cancel' : ($swap ? 'change' : 'cancel');
+            $name = self::program_name($key);
+            $out[] = array('program' => $key, 'name' => $name, 'what' => $what, 'url' => $url,
+                'text' => $name . ': ' . $what . ' a session on its Book page.');
+        }
+        return $out;
+    }
+
+    // ------------------------------------------------------------------
+    // Change (stage 2): the writer (spec 4.5, 4.7)
+    // ------------------------------------------------------------------
+
+    /**
+     * Spec 4.7: move one booked line to another session of the same
+     * product, for the account whose booking it is. Returns array(ok,
+     * state ('' when no journal row was written, else the row's), code,
+     * message (the member's words), change_id, back ('view' to draw the
+     * Change view again, else 'list')). The money never moves.
+     *
+     * A: the account, the program, bookable, selling and the switch; the
+     * line already moved here by another tab answers Done with no row; a
+     * line no longer on `from` is refused; then 3.3 to 3.5. B: the claim
+     * (swap|ITEM|N, N the line's count read again + 1; a refused, busy or
+     * handled unknown row is taken over). C: the order lock. D: the
+     * product's session lock. E to K in swap_locked(). L: the locks given
+     * back. M: after_swap().
+     */
+    public static function swap_line($key, $item_id, $from, $to, $user_id, $actor = 'member') {
+        $key = (string) $key;
+        $item_id = intval($item_id);
+        $from = intval($from);
+        $to = intval($to);
+        $user_id = intval($user_id);
+        $actor = $actor === 'committee' ? 'committee' : 'member';
+        if ($user_id <= 0) {
+            return self::answer(false, '', 'login', 'Log in to change a booking.');
+        }
+        if ($key === '' || !class_exists('TeamOversight_Programs') || !is_array(TeamOversight_Programs::get_program($key))) {
+            return self::answer(false, '', 'program', 'That program isn\'t on sale.');
+        }
+        if (!self::table_exists() || !self::open_to($key, 'swap', $user_id)
+            || !TeamOversight_Program_Booking::bookable($key) || !TeamOversight_Program_Sessions::selling($key)) {
+            return self::answer(false, '', 'switch_off', self::SWITCH_OFF_WORDS);
+        }
+        $setup = TeamOversight_Program_Setup::get($key);
+
+        // A. On the normal reads.
+        $f = self::line_facts($item_id);
+        if (!is_array($f) || intval($f['customer']) !== $user_id) {
+            return self::answer(false, '', 'not_yours', self::NOT_YOURS_WORDS);
+        }
+        $last = empty($f['swaps']) ? null : end($f['swaps']);
+        if ($to > 0 && intval($f['variation_id']) === $to && is_array($last) && isset($last['from'], $last['to'])
+            && intval($last['from']) === $from && intval($last['to']) === $to && is_array($f['row'])) {
+            // Another tab made this move: the Done notice again, no claim, no row.
+            return self::answer(true, 'done', 'done', self::done_words($f['row'], isset($last['from_date']) ? (string) $last['from_date'] : ''),
+                isset($last['change']) ? intval($last['change']) : 0);
+        }
+        if (intval($f['variation_id']) !== $from) {
+            return self::answer(false, '', 'stale_from', self::STALE_WORDS);
+        }
+        $code = self::source_problem($key, $f, $setup, $user_id, 'swap');
+        if ($code !== '') {
+            return self::answer(false, '', $code, self::problem_words($code, $setup, count($f['swaps'])));
+        }
+        $code = self::target_problem($key, $f, $to, $setup, self::target_context($key, $user_id));
+        if ($code !== '') {
+            return self::answer(false, '', $code, self::problem_words($code, $setup));
+        }
+        self::fault('checked', 0);
+
+        // B. The claim: the change number from the line read again (another request may have moved it since A).
+        $f = self::line_facts($item_id, true);
+        if (!is_array($f) || intval($f['customer']) !== $user_id || !isset($f['kids'][$from], $f['kids'][$to])) {
+            return self::answer(false, '', 'not_yours', self::NOT_YOURS_WORDS);
+        }
+        $n = count($f['swaps']) + 1;
+        $from_row = $f['kids'][$from];
+        $to_row = $f['kids'][$to];
+        list($change_id, $existing) = self::claim_swap('swap|' . $item_id . '|' . $n, array(
+            'program' => $key,
+            'order_id' => intval($f['order_id']),
+            'order_item_id' => $item_id,
+            'user_id' => $user_id,
+            'from_variation' => $from,
+            'from_date' => (string) $from_row['date'],
+            'from_slot' => (string) $from_row['slot'],
+            'to_variation' => $to,
+            'to_date' => (string) $to_row['date'],
+            'to_slot' => (string) $to_row['slot'],
+        ));
+        if ($change_id <= 0) {
+            if (!is_array($existing)) {
+                return self::answer(false, '', 'claim', self::UNDONE_WORDS);
+            }
+            if ($existing['state'] === 'claimed' || $existing['state'] === 'refunding') {
+                return self::answer(false, (string) $existing['state'], 'claimed', self::CLAIMED_WORDS, intval($existing['id']));
+            }
+            if ($existing['state'] === 'done') {
+                return self::answer(true, 'done', 'done', self::row_done_words($existing), intval($existing['id']));
+            }
+            return self::answer(false, (string) $existing['state'], 'unsettled', self::ASK_CHANGE_WORDS . '.', intval($existing['id']));
+        }
+
+        // C. The order lock.
+        $order_id = intval($f['order_id']);
+        $product_id = intval($f['product_id']);
+        if (!self::order_lock($order_id, self::LOCK_WAIT_MEMBER)) {
+            self::set_state($change_id, 'claimed', 'busy', array('reason' => 'order_lock'));
+            return self::answer(false, 'busy', 'order_lock', self::ORDER_LOCK_WORDS, $change_id);
+        }
+        $result = null;
+        try {
+            // D. The product's session lock.
+            if (!TeamOversight_Program_Sessions::take_lock($product_id)) {
+                self::set_state($change_id, 'claimed', 'busy', array('reason' => 'session_lock'));
+                $result = self::answer(false, 'busy', 'session_lock', self::SESSION_LOCK_WORDS, $change_id);
+            } else {
+                try {
+                    $result = self::swap_locked($key, $item_id, $from, $to, $user_id, $actor, $change_id, $setup);
+                } finally {
+                    TeamOversight_Program_Sessions::release_lock($product_id);
+                }
+            }
+        } finally {
+            self::order_unlock($order_id);
+        }
+        // M. After the locks.
+        if (is_array($result) && $result['state'] === 'done') {
+            self::after_swap($change_id, intval($f['customer']), $order_id);
+        }
+        return $result;
+    }
+
+    /**
+     * Spec 4.7 E to K, both locks held: everything read again, fresh, then
+     * F take the new place (take_places()), G give the old one back, H
+     * rewrite the line, I the private order note, J the product's sync, K
+     * the row done. A throw after F undoes what ran, in reverse, while the
+     * locks are still held (undo_swap()).
+     */
+    private static function swap_locked($key, $item_id, $from, $to, $user_id, $actor, $change_id, array $setup) {
+        $f = null;
+        $refuse = function ($code) use ($change_id, $setup, &$f) {
+            self::set_state($change_id, 'claimed', 'refused', array('reason' => $code));
+            $row = self::row($change_id);
+            if (is_array($row)) {
+                self::log_row(self::LOG_TYPE, $row, 'change refused: ' . $code);
+            }
+            return self::answer(false, 'refused', $code, self::problem_words($code, $setup, is_array($f) ? count($f['swaps']) : 0), $change_id);
+        };
+
+        // E. Everything again, fresh.
+        $f = self::line_facts($item_id, true);
+        if (!is_array($f) || intval($f['customer']) !== $user_id) {
+            return $refuse('not_yours');
+        }
+        if (intval($f['variation_id']) === $to) {
+            // Another request moved it between A and the lock: this row never moved anything.
+            self::set_state($change_id, 'claimed', 'refused', array('reason' => 'already_done'));
+            $done = is_array($f['row']) ? self::done_words($f['row'], isset($f['kids'][$from]) ? (string) $f['kids'][$from]['date'] : '') : self::CLAIMED_WORDS;
+            return self::answer(true, 'refused', 'already_done', $done, $change_id);
+        }
+        if (intval($f['variation_id']) !== $from) {
+            return $refuse('stale_from');
+        }
+        $code = self::source_problem($key, $f, $setup, $user_id, 'swap', $change_id);
+        if ($code === '') {
+            $code = self::target_problem($key, $f, $to, $setup, self::target_context($key, $user_id));
+        }
+        if ($code !== '') {
+            return $refuse($code);
+        }
+        $order = $f['order'];
+        $item = $f['item'];
+        $qty = intval($f['qty']);
+        $reduced = intval($f['reduced']);
+        $product_id = intval($f['product_id']);
+        $from_row = $f['row'];
+        $from_row['end'] = TeamOversight_Program_Sessions::session_end($from_row);
+        $to_row = $f['kids'][$to];
+        $to_row['end'] = TeamOversight_Program_Sessions::session_end($to_row);
+        clean_post_cache($to);
+        $to_variation = wc_get_product($to);
+        $from_variation = wc_get_product($from);
+        if (!($to_variation instanceof WC_Product) || !($from_variation instanceof WC_Product)) {
+            return $refuse('target_gone');
+        }
+
+        // What H changes, kept to put back.
+        $snap = array(
+            'name' => $item->get_name(),
+            'tax_class' => $item->get_tax_class(),
+            'session' => array(
+                TeamOversight_Program_Booking::META_DATE => (string) $item->get_meta(TeamOversight_Program_Booking::META_DATE, true),
+                TeamOversight_Program_Booking::META_SLOT => (string) $item->get_meta(TeamOversight_Program_Booking::META_SLOT, true),
+                TeamOversight_Program_Booking::META_END => (string) $item->get_meta(TeamOversight_Program_Booking::META_END, true),
+            ),
+            'visible' => array(),
+            'had_swaps' => $item->meta_exists(self::SWAPS_META),
+            'swaps' => $f['swaps'],
+        );
+        foreach ($item->get_meta_data() as $meta) {
+            if (is_string($meta->key) && $meta->key !== '' && $meta->key[0] !== '_' && !array_key_exists($meta->key, $snap['visible'])) {
+                $snap['visible'][$meta->key] = $meta->value;
+            }
+        }
+
+        $step = '';
+        $line_started = false;
+        $note_id = 0;
+        try {
+            // F. The new place, through the guard.
+            $take = TeamOversight_Program_Sessions::take_places($to, $qty);
+            if (empty($take['ok'])) {
+                return $refuse('target_full');
+            }
+            $step = 'took';
+            self::set_step($change_id, 'took');
+            self::fault('took', $change_id);
+
+            // G. The old place back, by _reduced_stock.
+            wc_update_product_stock($from_variation, $reduced, 'increase');
+            $step = 'gave';
+            self::set_step($change_id, 'gave');
+            self::fault('gave', $change_id);
+
+            // H. The line: the session, its labels and metas; its money untouched.
+            $line_started = true;
+            $item->set_product($to_variation);
+            $item->update_meta_data(TeamOversight_Program_Booking::META_DATE, (string) $to_row['date']);
+            $item->update_meta_data(TeamOversight_Program_Booking::META_SLOT, (string) $to_row['slot']);
+            $item->update_meta_data(TeamOversight_Program_Booking::META_END, (string) $to_row['end']);
+            $swaps = $f['swaps'];
+            $swaps[] = array(
+                'change' => intval($change_id),
+                'from' => $from,
+                'from_date' => (string) $from_row['date'],
+                'from_slot' => (string) $from_row['slot'],
+                'to' => $to,
+                'to_date' => (string) $to_row['date'],
+                'to_slot' => (string) $to_row['slot'],
+                'at' => time(),
+                'by' => $actor,
+            );
+            $item->update_meta_data(self::SWAPS_META, $swaps);
+            $item->save();
+            $step = 'line';
+            self::set_step($change_id, 'line');
+            self::fault('line', $change_id);
+
+            // I. A private note (never a customer note).
+            $note_id = intval($order->add_order_note(
+                'Session changed by ' . ($actor === 'committee' ? 'the committee' : 'the customer on the Book page') . ': '
+                . self::session_words($from_row) . " \u{2192} " . self::session_words($to_row)
+                . ' (line #' . $item_id . ', change #' . intval($change_id) . '). Price unchanged.',
+                0,
+                false
+            ));
+            $order->save();
+            self::fault('note', $change_id);
+
+            // J. The product's sync, as with_session() does.
+            if (class_exists('WC_Product_Variable')) {
+                WC_Product_Variable::sync($product_id);
+            }
+            wc_delete_product_transients($product_id);
+
+            // K.
+            if (self::set_state($change_id, 'claimed', 'done') !== 1) {
+                $row = self::row($change_id);
+                self::alert(is_array($row) ? $row : array('id' => $change_id, 'program' => $key), 'the line moved, but the change row wasn\'t in the state expected when it was marked done');
+            }
+        } catch (Throwable $e) {
+            return self::undo_swap($e, $change_id, $step, $line_started, $note_id, $item, $snap, $from_variation, $to, $qty, $reduced, $product_id);
+        }
+        return self::answer(true, 'done', 'done', self::done_words($to_row, (string) $from_row['date']), $change_id);
+    }
+
+    /**
+     * Spec 4.7: a throw after F undoes what ran, in reverse, under both
+     * locks: the line (H), the order note, the old place taken again (G:
+     * take_places(); when a checkout took it in the gap the session is one
+     * place over), the new place given back (F). All undone: `refused`
+     * (reason `undone`) and one program_changes line; else `unknown` and
+     * one alert. No SQL transaction: the site has a persistent object cache.
+     */
+    private static function undo_swap(Throwable $e, $change_id, $step, $line_started, $note_id, $item, array $snap, $from_variation, $to, $qty, $reduced, $product_id) {
+        $problems = array();
+        if ($line_started) {
+            try {
+                $item->set_product($from_variation);
+                $item->set_name($snap['name']);
+                $item->set_tax_class($snap['tax_class']);
+                foreach ($snap['visible'] as $meta_key => $value) {
+                    $item->update_meta_data($meta_key, $value);
+                }
+                foreach ($snap['session'] as $meta_key => $value) {
+                    if ($value === '') {
+                        $item->delete_meta_data($meta_key);
+                    } else {
+                        $item->update_meta_data($meta_key, $value);
+                    }
+                }
+                if ($snap['had_swaps']) {
+                    $item->update_meta_data(self::SWAPS_META, $snap['swaps']);
+                } else {
+                    $item->delete_meta_data(self::SWAPS_META);
+                }
+                $item->save();
+            } catch (Throwable $x) {
+                $problems[] = 'the line could not be put back (' . self::short_message($x->getMessage()) . ')';
+            }
+        }
+        if (intval($note_id) > 0 && function_exists('wc_delete_order_note')) {
+            try {
+                wc_delete_order_note(intval($note_id));
+            } catch (Throwable $x) {
+                $problems[] = 'the order note #' . intval($note_id) . ' stayed';
+            }
+        }
+        if ($step === 'gave' || $step === 'line') {
+            try {
+                $back = TeamOversight_Program_Sessions::take_places(intval($from_variation->get_id()), intval($reduced));
+                if (empty($back['ok'])) {
+                    $problems[] = 'the place given back on the old session was taken by a checkout, so that session is one place over';
+                }
+            } catch (Throwable $x) {
+                $problems[] = 'the old session\'s place could not be taken back (' . self::short_message($x->getMessage()) . ')';
+            }
+        }
+        if ($step === 'took' || $step === 'gave' || $step === 'line') {
+            try {
+                wc_update_product_stock(wc_get_product(intval($to)), intval($qty), 'increase');
+            } catch (Throwable $x) {
+                $problems[] = 'the new session\'s place could not be given back (' . self::short_message($x->getMessage()) . ')';
+            }
+        }
+        try {
+            if (class_exists('WC_Product_Variable')) {
+                WC_Product_Variable::sync(intval($product_id));
+            }
+            wc_delete_product_transients(intval($product_id));
+        } catch (Throwable $x) {
+            $problems[] = 'the product could not be synced';
+        }
+        $why = self::short_message($e->getMessage());
+        if (empty($problems)) {
+            self::set_state($change_id, 'claimed', 'refused', array('reason' => 'undone'));
+            $row = self::row($change_id);
+            if (is_array($row)) {
+                self::log_row(self::LOG_TYPE, $row, 'change stopped by an error and was undone: ' . $why);
+            }
+            return self::answer(false, 'refused', 'undone', self::UNDONE_WORDS, $change_id);
+        }
+        self::set_state($change_id, 'claimed', 'unknown', array('reason' => 'undo: ' . $why));
+        $row = self::row($change_id);
+        self::alert(is_array($row) ? $row : array('id' => $change_id), 'change stopped part way (' . $why . ') and wasn\'t fully undone: '
+            . implode('; ', $problems) . '. Check the line and both sessions\' places, then mark it handled');
+        return self::answer(false, 'unknown', 'unknown', self::PART_WAY_WORDS, $change_id);
+    }
+
+    /**
+     * Spec 4.7 M, after the locks: the request caches, the account's
+     * calendar (no status change happens, so order_changed() doesn't fire),
+     * the analytics row moved at shutdown, one program_changes line and the
+     * grant check. The Booking changed email (the outbox's `changed` kind)
+     * comes with stage 4. Nothing here undoes the change.
+     */
+    private static function after_swap($change_id, $customer_id, $order_id) {
+        $row = self::row($change_id);
+        try {
+            TeamOversight_Program_Booking::flush_cache();
+            TeamOversight_Programs::flush_program_caches();
+            if (class_exists('TeamOversight_Calendar') && method_exists('TeamOversight_Calendar', 'drop_cache')) {
+                TeamOversight_Calendar::drop_cache(intval($customer_id));
+            }
+            TeamOversight_Programs::queue_import(intval($order_id));
+        } catch (Throwable $e) {
+            self::alert(is_array($row) ? $row : array('id' => $change_id), 'the caches after a change couldn\'t all be dropped: ' . self::short_message($e->getMessage()) . '. The change stands');
+        }
+        if (is_array($row)) {
+            self::log_row(self::LOG_TYPE, $row, 'moved from ' . self::log_session($row['from_date'], $row['from_slot']) . ' to '
+                . self::log_session($row['to_date'], $row['to_slot']) . ' by the ' . (self::row_actor($row) === 'committee' ? 'committee' : 'member'), ' ');
+        }
+        self::grant_check($change_id);
+    }
+
+    /**
+     * Spec 4.5: the claim. INSERT IGNORE on claim_key; when no row goes in,
+     * a refused, busy, or handled unknown swap row is taken over by one
+     * compare-and-set that rewrites every per-attempt column. Returns
+     * array(change id, null) when this request owns the row, else array(0,
+     * the existing row or null).
+     */
+    private static function claim_swap($claim_key, array $c) {
+        global $wpdb;
+        $table = self::table();
+        $now = time();
+        $inserted = $wpdb->query($wpdb->prepare(
+            "INSERT IGNORE INTO {$table} (claim_key, kind, program, order_id, order_item_id, user_id, from_variation, from_date, from_slot,
+                to_variation, to_date, to_slot, state, step, reason, created_ts, updated_ts, claimed_ts)
+             VALUES (%s, 'swap', %s, %d, %d, %d, %d, %s, %s, %d, %s, %s, 'claimed', '', '', %d, %d, %d)",
+            $claim_key, $c['program'], $c['order_id'], $c['order_item_id'], $c['user_id'], $c['from_variation'], $c['from_date'], $c['from_slot'],
+            $c['to_variation'], $c['to_date'], $c['to_slot'], $now, $now, $now
+        ));
+        if (intval($inserted) === 1) {
+            return array(intval($wpdb->insert_id), null);
+        }
+        $taken = $wpdb->query($wpdb->prepare(
+            "UPDATE {$table} SET state = 'claimed', claimed_ts = %d, updated_ts = %d, from_variation = %d, from_date = %s, from_slot = %s,
+                to_variation = %d, to_date = %s, to_slot = %s, shown_cents = NULL, amount_cents = NULL, step = '', snap = NULL, reason = '',
+                refund_id = NULL, square_refund_id = NULL, handled_by = NULL, handled_ts = NULL
+             WHERE claim_key = %s AND (state IN ('refused', 'busy') OR (kind = 'swap' AND state = 'unknown' AND handled_ts IS NOT NULL))",
+            $now, $now, $c['from_variation'], $c['from_date'], $c['from_slot'], $c['to_variation'], $c['to_date'], $c['to_slot'], $claim_key
+        ));
+        $row = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$table} WHERE claim_key = %s", $claim_key), ARRAY_A);
+        if (intval($taken) === 1 && is_array($row)) {
+            return array(intval($row['id']), null);
+        }
+        return array(0, is_array($row) ? $row : null);
+    }
+
+    /** A compare-and-set of a row's state (with updated_ts and any other columns given); the rows changed (1 or 0). */
+    private static function set_state($change_id, $expect, $state, array $extra = array()) {
+        global $wpdb;
+        $data = array_merge(array('state' => (string) $state, 'updated_ts' => time()), $extra);
+        if (isset($data['reason'])) {
+            $data['reason'] = self::short_message((string) $data['reason']);
+        }
+        return intval($wpdb->update(self::table(), $data, array('id' => intval($change_id), 'state' => (string) $expect)));
+    }
+
+    /** How far a claimed swap got (took, gave, line). */
+    private static function set_step($change_id, $step) {
+        global $wpdb;
+        $wpdb->update(self::table(), array('step' => (string) $step, 'updated_ts' => time()), array('id' => intval($change_id), 'state' => 'claimed'));
+    }
+
+    /** swap_line()'s answer. */
+    private static function answer($ok, $state, $code, $message, $change_id = 0) {
+        return array(
+            'ok' => (bool) $ok,
+            'state' => (string) $state,
+            'code' => (string) $code,
+            'message' => (string) $message,
+            'change_id' => intval($change_id),
+            'back' => in_array((string) $code, self::VIEW_CODES, true) ? 'view' : 'list',
+        );
+    }
+
+    /** "Sun 24 Jan 2027, 5:00pm to 7:00pm" for a session row (date, slot, end). */
+    public static function session_words(array $row) {
+        $date = isset($row['date']) ? (string) $row['date'] : '';
+        $time = TeamOversight_Program_Booking::group_label(isset($row['slot']) ? (string) $row['slot'] : '', isset($row['end']) ? (string) $row['end'] : '');
+        return self::date_words($date) . ($time !== '' ? ', ' . $time : '');
+    }
+
+    /** "Sun 24 Jan" from a Y-m-d (anything else as it is). */
+    public static function short_day($ymd) {
+        if (!is_string($ymd) || !preg_match('/^(\d{4})-(\d{2})-(\d{2})$/D', $ymd, $m) || !checkdate(intval($m[2]), intval($m[3]), intval($m[1]))) {
+            return (string) $ymd;
+        }
+        return gmdate('D j M', gmmktime(0, 0, 0, intval($m[2]), intval($m[3]), intval($m[1])));
+    }
+
+    /** Spec 4.7 M: "Done. You're now booked on Sun 31 Jan 2027, 5:00pm to 7:00pm instead of Sun 24 Jan." */
+    private static function done_words(array $to_row, $from_date) {
+        if (!isset($to_row['end']) || (string) $to_row['end'] === '') {
+            $to_row['end'] = TeamOversight_Program_Sessions::session_end($to_row);
+        }
+        return 'Done. You\'re now booked on ' . self::session_words($to_row) . ($from_date !== '' ? ' instead of ' . self::short_day($from_date) : '') . '.';
+    }
+
+    /** The Done notice again from a done journal row (its end read from the session). */
+    private static function row_done_words(array $row) {
+        $vid = intval($row['to_variation']);
+        $end = $vid > 0 ? (string) get_post_meta($vid, TeamOversight_Program_Booking::META_END, true) : '';
+        return self::done_words(array('date' => (string) $row['to_date'], 'slot' => (string) $row['to_slot'], 'end' => $end), (string) $row['from_date']);
+    }
+
+    /** "Sun 24 Jan 2027 5:00pm" for a log line. */
+    private static function log_session($date, $slot) {
+        $time = TeamOversight_Program_Sessions::time_label((string) $slot);
+        return self::date_words((string) $date) . ($time !== '' ? ' ' . $time : '');
+    }
+
+    /** Who made a swap row's move, from the line's _murvc_swaps entry naming the row ('member' when it can't be read). */
+    private static function row_actor(array $row) {
+        $item = class_exists('WC_Order_Factory') ? WC_Order_Factory::get_order_item(intval($row['order_item_id'])) : null;
+        foreach (self::swaps_of($item) as $entry) {
+            if (is_array($entry) && isset($entry['change'], $entry['by']) && intval($entry['change']) === intval($row['id'])) {
+                return (string) $entry['by'];
+            }
+        }
+        return 'member';
     }
 
     // ------------------------------------------------------------------
@@ -533,6 +1558,8 @@ class TeamOversight_Program_Changes {
         if (function_exists('wc_delete_shop_order_transients')) {
             wc_delete_shop_order_transients($order_id);
         }
+        // 2.2.0 stage 2: the order's item list is cached under a plain key the group flush above doesn't reach.
+        wp_cache_delete('order-items-' . $order_id, 'orders');
         $order = wc_get_order($order_id);
         return ($order instanceof WC_Order) ? $order : null;
     }
@@ -723,14 +1750,14 @@ class TeamOversight_Program_Changes {
      * (change #ID)." on the membership channel, the account in context.
      * Numbers and dates only.
      */
-    public static function log_row($type, array $row, $words) {
+    public static function log_row($type, array $row, $words, $sep = ', ') {
         if (!class_exists('TeamOversight_Log')) {
             return;
         }
         $key = isset($row['program']) ? (string) $row['program'] : '';
         $line = ($key !== '' ? self::program_name($key) . ': ' : '')
             . (!empty($row['order_id']) ? 'order #' . intval($row['order_id']) . ' ' : '')
-            . (!empty($row['order_item_id']) ? 'line #' . intval($row['order_item_id']) . ', ' : '')
+            . (!empty($row['order_item_id']) ? 'line #' . intval($row['order_item_id']) . (string) $sep : '')
             . rtrim((string) $words, '. ')
             . ' (change #' . (isset($row['id']) ? intval($row['id']) : 0) . ').';
         $args = !empty($row['user_id']) ? array('user_id' => intval($row['user_id'])) : array();
