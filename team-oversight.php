@@ -2,7 +2,7 @@
 /**
  * Plugin Name: MURVC Club Manager
  * Description: MURVC club management: membership tiers and reporting (Club Membership), VVL trials, selections, assignments, fees and readiness (VVL Oversight), casual program attendance (Club Programs), coach profiles (Coaches), the club's policies and AGM papers (Club documents), and the Keep it up volleyball game with its members' leaderboard.
- * Version: 2.1.3
+ * Version: 2.2.0
  * Author: MURVC
  * Requires at least: 5.0
  * Requires PHP: 7.4
@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('TEAM_OVERSIGHT_VERSION', '2.1.3');
+define('TEAM_OVERSIGHT_VERSION', '2.2.0');
 define('TEAM_OVERSIGHT_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('TEAM_OVERSIGHT_PLUGIN_URL', plugin_dir_url(__FILE__));
 
@@ -309,6 +309,11 @@ function team_oversight_create_tables() {
     if (class_exists('TeamOversight_Program_Emails') && method_exists('TeamOversight_Program_Emails', 'table_sql')) {
         $tables['team_program_emails'] = TeamOversight_Program_Emails::table_sql();
     }
+    // 2.2.0: the Club Programs member changes journal (one row per member change or cancel of a booked session).
+    require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-program-changes.php';
+    if (class_exists('TeamOversight_Program_Changes') && method_exists('TeamOversight_Program_Changes', 'table_sql')) {
+        $tables['team_program_changes'] = TeamOversight_Program_Changes::table_sql();
+    }
 
     require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
 
@@ -371,6 +376,9 @@ function team_oversight_init() {
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-calendar.php';
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-program-calendar.php';
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-program-emails.php';
+    // 2.2.0: members change or cancel their own Club Programs sessions (the journal, the order lock, the committee
+    // refund guard, the stale order screen guard, the grant check).
+    require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-program-changes.php';
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-committee-access.php';
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-coach-portal.php';
     // 1.91.0: club transfer limits (per team and club-wide), the coach portal's check, exceptions, the Configuration box.
@@ -519,6 +527,11 @@ function team_oversight_init() {
         if (class_exists($calendar_class) && method_exists($calendar_class, 'register_hooks')) {
             call_user_func(array($calendar_class, 'register_hooks'));
         }
+    }
+    // 2.2.0: member changes: the committee refund guard, the $0.00 refund email filter, the stale order screen guard
+    // and the order lock's release at shutdown; static and added once.
+    if (class_exists('TeamOversight_Program_Changes')) {
+        TeamOversight_Program_Changes::register_hooks();
     }
     new TeamOversight_Payments();
     new TeamOversight_Readiness();

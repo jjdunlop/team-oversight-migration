@@ -730,6 +730,15 @@ class TeamOversight_Database {
             dbDelta(TeamOversight_Program_Emails::table_sql());
         }
 
+        // 2.2.0: the Club Programs member changes journal (TeamOversight_Program_Changes::table_sql(), one row per
+        // member change or cancel of a booked session; rows are never deleted), behind its SHOW TABLES check, so a
+        // normal load issues no CREATE.
+        if (class_exists('TeamOversight_Program_Changes') && method_exists('TeamOversight_Program_Changes', 'table_sql')
+            && !$wpdb->get_var("SHOW TABLES LIKE '{$wpdb->prefix}team_program_changes'")) {
+            require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
+            dbDelta(TeamOversight_Program_Changes::table_sql());
+        }
+
         // 2.1.2: a grant that follows bookings (club decision, 9 Dec 2026) keeps the dates the site last set on it in
         // follow_start / follow_end (NULL = it doesn't follow). Columns only: nothing that exists moves at deploy
         // (TeamOversight_Memberships::follow_backfill() is run by hand). The table is made above; once the columns
@@ -1388,6 +1397,10 @@ class TeamOversight_Database {
         // 2.1.0: the Club Programs emails outbox.
         if (class_exists('TeamOversight_Program_Emails') && method_exists('TeamOversight_Program_Emails', 'table_sql')) {
             $tables['team_program_emails'] = TeamOversight_Program_Emails::table_sql();
+        }
+        // 2.2.0: the Club Programs member changes journal.
+        if (class_exists('TeamOversight_Program_Changes') && method_exists('TeamOversight_Program_Changes', 'table_sql')) {
+            $tables['team_program_changes'] = TeamOversight_Program_Changes::table_sql();
         }
 
         require_once(ABSPATH . 'wp-admin/includes/upgrade.php');

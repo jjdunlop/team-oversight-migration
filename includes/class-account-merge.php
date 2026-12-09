@@ -201,6 +201,12 @@ class TeamOversight_Account_Merge {
             // user_id, so the plain re-point never collides; a queued row re-pointed beside the kept
             // account's own sent row is skipped as a duplicate at send time).
             array('team_program_emails', 'user_id'),
+            // 2.2.0: the Club Programs member changes journal: the account that made the change, and the staff
+            // columns of who handled its outcome or its top-up. claim_key holds line ids, never a user id, so the
+            // plain re-point never collides.
+            array('team_program_changes', 'user_id'),
+            array('team_program_changes', 'handled_by'),
+            array('team_program_changes', 'topup_by'),
         );
     }
 
@@ -1088,8 +1094,11 @@ class TeamOversight_Account_Merge {
                     'team_accreditations' => 'VV accreditation rows',
                     // 2.1.0.
                     'team_program_emails' => 'Club Programs emails',
+                    // 2.2.0.
+                    'team_program_changes' => 'Club Programs member changes',
                 );
-                $key = isset($label[$short]) && $col !== 'granted_by' && $col !== 'actor_id' && $col !== 'marked_by' && $col !== 'removed_by' && $col !== 'changed_by' ? $label[$short] : 'Other club records (staff columns)';
+                $key = isset($label[$short]) && $col !== 'granted_by' && $col !== 'actor_id' && $col !== 'marked_by' && $col !== 'removed_by' && $col !== 'changed_by'
+                    && $col !== 'handled_by' && $col !== 'topup_by' ? $label[$short] : 'Other club records (staff columns)';
                 $moves[$key] = (isset($moves[$key]) ? $moves[$key] : 0) + $n;
             }
         }

@@ -108,7 +108,21 @@ class TeamOversight_Program_Setup {
         'bookings_open', 'last_switch',
         // 2.1.0: the Emails tab's Session details and the four Club Programs emails.
         'venue', 'bring', 'good_to_know', 'mail_booked', 'mail_cancelled', 'mail_reminder', 'mail_venue',
+        // 2.2.0: the Member changes box (TeamOversight_Program_Changes::open_to() is the switches' one reader).
+        'swap_mode', 'cancel_mode', 'change_hours', 'swap_limit',
     );
+
+    /**
+     * 2.2.0: a member changes switch (swap_mode, cancel_mode): off, admins
+     * (only accounts with manage_options) or on. A stored value outside the
+     * three reads as off (get()'s structural pass drops it, the default is
+     * off). Value => the words the box and the log use.
+     */
+    const CHANGE_MODES = array('off' => 'Off', 'admins' => 'Administrators only', 'on' => 'On');
+    /** 2.2.0: the change deadline, hours before the session starts. */
+    const MAX_CHANGE_HOURS = 168;
+    /** 2.2.0: how many times a member may move one booked line. */
+    const MAX_SWAP_LIMIT = 9;
 
     /**
      * 2.1.0: the four emails' fields, each array(on, since, subject, heading,
@@ -188,6 +202,12 @@ class TeamOversight_Program_Setup {
             'mail_cancelled' => self::mail_default(),
             'mail_reminder' => self::mail_default(),
             'mail_venue' => self::mail_default(),
+            // 2.2.0: members change nothing until a switch is moved; changes close 24 hours before a session;
+            // a booked line moves at most 3 times.
+            'swap_mode' => 'off',
+            'cancel_mode' => 'off',
+            'change_hours' => 24,
+            'swap_limit' => 3,
         );
     }
 
@@ -357,6 +377,16 @@ class TeamOversight_Program_Setup {
             case 'mail_reminder':
             case 'mail_venue':
                 return self::check_mail($field, $value, $full);
+            case 'swap_mode':
+            case 'cancel_mode':
+                if (is_string($value) && array_key_exists($value, self::CHANGE_MODES)) {
+                    return array(true, $value, array());
+                }
+                return array(false, null, array(self::label($field) . ' must be Off, Administrators only or On.'));
+            case 'change_hours':
+                return self::check_whole($field, $value, 0, self::MAX_CHANGE_HOURS);
+            case 'swap_limit':
+                return self::check_whole($field, $value, 0, self::MAX_SWAP_LIMIT);
         }
         return array(false, null, array('There is no setup field called ' . sanitize_key($field) . '.'));
     }
@@ -507,6 +537,10 @@ class TeamOversight_Program_Setup {
             'mail_cancelled' => 'Session cancelled email',
             'mail_reminder' => 'Reminder email',
             'mail_venue' => 'Venue changed email',
+            'swap_mode' => 'Members can change sessions',
+            'cancel_mode' => 'Members can cancel sessions',
+            'change_hours' => 'Change deadline (hours before the session starts)',
+            'swap_limit' => 'Changes per booking',
         );
         return isset($labels[$field]) ? $labels[$field] : $field;
     }
@@ -1464,6 +1498,12 @@ class TeamOversight_Program_Setup {
         if ($field === 'venue') {
             return (string) $was !== (string) $value ? array('Default venue changed ' . self::describe($field, $was) . ' -> ' . self::describe($field, $value)) : array();
         }
+        // 2.2.0 (spec 4.20): "Members can cancel sessions: Off to Administrators only".
+        if ($field === 'swap_mode' || $field === 'cancel_mode') {
+            return (string) $was !== (string) $value
+                ? array(self::label($field) . ': ' . self::describe($field, $was) . ' to ' . self::describe($field, $value))
+                : array();
+        }
         return null;
     }
 
@@ -1481,6 +1521,10 @@ class TeamOversight_Program_Setup {
         }
         if (array_key_exists($field, self::MAIL_FIELDS)) {
             return (is_array($value) && !empty($value['on'])) ? 'on' : 'off';
+        }
+        // 2.2.0: a member changes switch in the box's words (a value outside the three reads as Off).
+        if ($field === 'swap_mode' || $field === 'cancel_mode') {
+            return (is_string($value) && array_key_exists($value, self::CHANGE_MODES)) ? self::CHANGE_MODES[$value] : self::CHANGE_MODES['off'];
         }
         if (!is_array($value)) {
             if (in_array($field, array('prepared_product', 'booking_page', 'portal_page'), true)) {
@@ -1557,7 +1601,7 @@ class TeamOversight_Program_Setup {
      * Emails tab's boxes (EMAIL_BOXES: Session details and the four emails)
      * post here too and come back to the Emails tab.
      */
-    const BOXES = array('booking', 'price', 'tiers', 'blocks', 'details', 'mail_booked', 'mail_cancelled', 'mail_reminder', 'mail_venue');
+    const BOXES = array('booking', 'changes', 'price', 'tiers', 'blocks', 'details', 'mail_booked', 'mail_cancelled', 'mail_reminder', 'mail_venue');
     const EMAIL_BOXES = array('details', 'mail_booked', 'mail_cancelled', 'mail_reminder', 'mail_venue');
     /** 2.1.0: the Session details box's tick, posted '1' when ticked (drawn only while Venue changed is on). */
     const NOTIFY_FIELD = 'notify_venue';
@@ -1888,6 +1932,14 @@ class TeamOversight_Program_Setup {
                     $fields['close_at'] = $scalar('close_at');
                 }
                 return $fields;
+            case 'changes':
+                // 2.2.0 (spec 4.20): the two switches (off, admins, on), the deadline and the limit.
+                return array(
+                    'swap_mode' => $scalar('swap_mode'),
+                    'cancel_mode' => $scalar('cancel_mode'),
+                    'change_hours' => $scalar('change_hours'),
+                    'swap_limit' => $scalar('swap_limit'),
+                );
             case 'price':
                 $typed = ltrim($scalar('standard_price'), '$');
                 $typed_cents = self::money_cents($typed);
@@ -2317,6 +2369,7 @@ class TeamOversight_Program_Setup {
         }
         $out .= self::render_steps($key, $base_url)
             . self::box_booking($key, $setup, $rev)
+            . self::box_changes($key, $setup, $rev)
             . self::box_price($key, $setup, $rev)
             . self::box_tiers($key, $setup, $rev)
             . self::box_blocks($key, $setup, $rev)
@@ -2356,6 +2409,38 @@ class TeamOversight_Program_Setup {
                 'When a session stops taking bookings. At the end of the day lets a late arrival pay on the spot or that evening.')
             . '</tbody></table><p><button type="submit" class="button button-primary">Save booking</button></p></form></div>';
         return $out;
+    }
+
+    /**
+     * 2.2.0 (spec 4.20): the Member changes box, after Booking. Each switch
+     * (swap_mode, cancel_mode) is three radios, Off, Administrators only and
+     * On; then the deadline in hours before the session starts and the
+     * changes allowed per booking. TeamOversight_Program_Changes::open_to()
+     * is the switches' one reader.
+     */
+    private static function box_changes($key, array $setup, $rev) {
+        $radios = function ($field) use ($setup) {
+            $now = (is_string($setup[$field]) && array_key_exists($setup[$field], self::CHANGE_MODES)) ? $setup[$field] : 'off';
+            $out = '';
+            foreach (self::CHANGE_MODES as $value => $words) {
+                $out .= '<label style="display: block; margin: 2px 0;"><input type="radio" name="' . esc_attr($field) . '" value="' . esc_attr($value) . '"'
+                    . checked($now, $value, false) . '> ' . esc_html($words) . '</label>';
+            }
+            return '<fieldset><legend class="screen-reader-text">' . esc_html(self::label($field)) . '</legend>' . $out . '</fieldset>';
+        };
+        return '<div class="murvc-setup-box" id="changes"><h2>Member changes</h2>' . self::form_open($key, 'box', 'changes', $rev)
+            . '<table class="murvc-setup-rows"><tbody>'
+            . self::field_row('Members can change sessions', $radios('swap_mode'),
+                'Members can move a booked session to another one at the same price, on the Book page, until the deadline. No money changes hands.')
+            . self::field_row('Members can cancel sessions', $radios('cancel_mode'),
+                'Members can cancel a booked session until the deadline. The refund goes to their card through Square at once, worked out like the order screen\'s refunds box.')
+            . self::field_row('<label for="murvc-change-hours">Deadline</label>', '<input type="number" name="change_hours" id="murvc-change-hours" min="0" max="' . self::MAX_CHANGE_HOURS . '" value="' . intval($setup['change_hours']) . '" style="width: 64px;"> hours',
+                'Hours before the session starts. It is never later than the booking cut-off.')
+            . self::field_row('<label for="murvc-swap-limit">Changes per booking</label>', '<input type="number" name="swap_limit" id="murvc-swap-limit" min="0" max="' . self::MAX_SWAP_LIMIT . '" value="' . intval($setup['swap_limit']) . '" style="width: 64px;">',
+                'How many times a member can move one booked session. 0 means never.')
+            . '</tbody></table>'
+            . '<p class="description">Administrators only: only accounts that can manage the site see and use it, so you can try it with your own booking before members see it.</p>'
+            . '<p><button type="submit" class="button button-primary">Save member changes</button></p></form></div>';
     }
 
     /**

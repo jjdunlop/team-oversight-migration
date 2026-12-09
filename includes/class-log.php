@@ -108,6 +108,11 @@ class TeamOversight_Log {
                 // 2.0.5: a member's extra addresses for copies of club emails: added, removed, stopped by the
                 // address, allowed again, the heads-up, a copy that wasn't delivered (masked addresses only).
                 'email_copies' => 'Club email copies',
+                // 2.2.0: members change or cancel their own Club Programs sessions: one line per change that went
+                // through or was refused inside the lock, and the alerts (a refund that failed or may have gone
+                // through, a grant check that threw); order, line and change numbers only, never a name or an email.
+                'program_changes' => 'Club Programs member changes',
+                'program_change_alert' => 'Club Programs member change alerts',
             ),
         );
 
