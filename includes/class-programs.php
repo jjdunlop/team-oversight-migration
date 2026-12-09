@@ -2557,8 +2557,13 @@ class TeamOversight_Programs {
                          data-search="<?php echo esc_attr(strtolower($card['player'] . ' ' . $card['name'] . ' ' . $card['email'])); ?>">
                         <div class="cac-header">
                             <span class="cac-name"><?php echo esc_html($shown_name); ?></span>
-                            <?php // A line naming someone else (1.86.0) isn't the account holder, so the account's age isn't theirs. ?>
-                            <?php echo $booked_by ? '' : self::age_html($card['user_id'], $selected_date); ?>
+                            <?php
+                            // A 1.86.0 line naming someone else (it carries a player key) isn't the
+                            // account holder, so the account's age isn't theirs. A line with no player
+                            // key is always the holder's (1.86.1 on), even when its Player no longer
+                            // matches the account's name because the name was changed after booking.
+                            echo ($booked_by && $card['player_key'] !== '') ? '' : self::age_html($card['user_id'], $selected_date);
+                            ?>
                             <span class="cac-chips">
                                 <?php if ($is_first): ?>
                                     <span class="verdict-chip chip-firsttimer" title="First session of this program — say hello, check they know where to go, and confirm their emergency contact.">👋 New here</span>
