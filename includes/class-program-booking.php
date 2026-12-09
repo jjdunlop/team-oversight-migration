@@ -53,6 +53,8 @@ class TeamOversight_Program_Booking {
     const GRANT_TAIL_DAYS = 28;
     /** Design 7.1.1: "N left" at 10 or fewer. */
     const SHOW_LEFT_AT = 10;
+    /** 2.1.2 (club request, 9 Dec 2026): an open session with more than SHOW_LEFT_AT free places says so, without the number. */
+    const PLACES_LEFT_WORDS = 'Places left';
     /** Club 2: a listed session that has started (still open until its cut-off, never ticked by a shortcut). */
     const STARTED_WORDS = 'Today, already started';
     /** 1.86.1: the Add form's required tick (these sessions are for the account holder). */
@@ -729,6 +731,29 @@ class TeamOversight_Program_Booking {
      * as WooCommerce's own check), less every line of it already in this
      * cart. 0 at least.
      */
+    /**
+     * 2.1.2 (club request, 9 Dec 2026): the places flag of a session open to book.
+     * 'Full' at 0, "N left" at SHOW_LEFT_AT or fewer, else PLACES_LEFT_WORDS (the
+     * number is never shown above SHOW_LEFT_AT). Pure.
+     */
+    public static function places_words($free) {
+        $free = intval($free);
+        if ($free <= 0) {
+            return 'Full';
+        }
+        return $free <= self::SHOW_LEFT_AT ? $free . ' left' : self::PLACES_LEFT_WORDS;
+    }
+
+    /** The places flag as a span: a pill, amber at SHOW_LEFT_AT or fewer; 'Full' stays plain text. */
+    private static function places_span($free) {
+        $free = intval($free);
+        $class = 'murvc-book-state';
+        if ($free > 0) {
+            $class .= ' murvc-book-flag' . ($free <= self::SHOW_LEFT_AT ? ' murvc-book-flag-low' : '');
+        }
+        return ' <span class="' . $class . '">' . esc_html(self::places_words($free)) . '</span>';
+    }
+
     public static function free_places($variation) {
         $product = $variation instanceof WC_Product ? $variation : wc_get_product(intval($variation));
         if (!$product) {
@@ -1164,6 +1189,7 @@ class TeamOversight_Program_Booking {
                 continue;
             }
             $any = true;
+            $flag = '';
             if ($row['state'] === 'cancelled') {
                 $state = 'Cancelled by the club';
             } elseif ($row['state'] === 'closed' || $row['status'] !== 'publish') {
@@ -1173,11 +1199,15 @@ class TeamOversight_Program_Booking {
                 $state = $free <= 0 ? 'Full' : ($free <= self::SHOW_LEFT_AT ? $free . ' left' : '');
                 if (!empty($row['started'])) {
                     $state = self::STARTED_WORDS . ($state !== '' ? ' (' . $state . ')' : '');
+                } elseif ($free > 0) {
+                    // 2.1.2: every open session carries the places flag.
+                    $state = '';
+                    $flag = self::places_span($free);
                 }
             }
             $out .= '<li class="murvc-book-row"><span class="murvc-book-date">' . esc_html(TeamOversight_Program_Sessions::date_label($row['date'])) . '</span>'
                 . self::venue_span($venue_names, $row['id'])
-                . ($state !== '' ? ' <span class="murvc-book-state">' . esc_html($state) . '</span>' : '') . '</li>';
+                . ($state !== '' ? ' <span class="murvc-book-state">' . esc_html($state) . '</span>' : '') . $flag . '</li>';
         }
         if (!$any) {
             $out .= '<li class="murvc-book-row">' . esc_html('No ' . $unit[1] . ' to book right now.') . '</li>';
@@ -1530,18 +1560,26 @@ class TeamOversight_Program_Booking {
                 $note = $state === 'have'
                     ? 'You have ' . $info[$row['id']]['have'] . ' place' . ($info[$row['id']]['have'] === 1 ? '' : 's')
                     : ($free <= self::SHOW_LEFT_AT ? $free . ' left' : '');
+                $flag = '';
                 if (!empty($row['started'])) {
                     $note = self::STARTED_WORDS . ': tick it only to pay for today' . ($note !== '' ? ' (' . $note . ')' : '');
+                } else {
+                    // 2.1.2: every open session carries the places flag (after You have N places).
+                    if ($state === 'open') {
+                        $note = '';
+                    }
+                    $flag = self::places_span($free);
                 }
                 $list .= '<li class="murvc-book-row is-' . $state . '"><label><input type="checkbox" name="dates[]" value="' . esc_attr($row['date']) . '" data-cents="' . intval($row['full_cents']) . '"' . ($is_ticked ? ' checked' : '') . '> '
                     . '<span class="murvc-book-date">' . esc_html($label) . '</span></label>'
                     . self::venue_span($venue_names, $row['id'])
-                    . ($note !== '' ? ' <span class="murvc-book-state">' . esc_html($note) . '</span>' : '') . '</li>';
+                    . ($note !== '' ? ' <span class="murvc-book-state">' . esc_html($note) . '</span>' : '') . $flag . '</li>';
             } else {
-                $text = isset($words[$state]) ? $words[$state] : ($free <= self::SHOW_LEFT_AT ? $free . ' left' : '');
+                $text = isset($words[$state]) ? $words[$state] : '';
+                $flag = isset($words[$state]) ? '' : self::places_span($free);
                 $list .= '<li class="murvc-book-row is-' . esc_attr($state) . '"><span class="murvc-book-date">' . esc_html($label) . '</span>'
                     . self::venue_span($venue_names, $row['id'])
-                    . ($text !== '' ? ' <span class="murvc-book-state">' . esc_html($text) . '</span>' : '') . '</li>';
+                    . ($text !== '' ? ' <span class="murvc-book-state">' . esc_html($text) . '</span>' : '') . $flag . '</li>';
             }
         }
         $list .= '</ul>';
@@ -1630,6 +1668,8 @@ class TeamOversight_Program_Booking {
         .murvc-book .murvc-book-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; padding: 7px 4px; border-bottom: 1px solid var(--mb-line); margin: 0; }
         .murvc-book .murvc-book-row label { display: flex; gap: 8px; align-items: center; margin: 0; cursor: pointer; }
         .murvc-book .murvc-book-state { color: var(--mb-muted); font-size: 0.92em; }
+        .murvc-book .murvc-book-flag { display: inline-block; padding: 0 8px; border: 1px solid currentColor; border-radius: 999px; color: var(--mb-good); font-weight: 600; line-height: 1.6; white-space: nowrap; }
+        .murvc-book .murvc-book-flag-low { color: var(--mb-warn); }
         .murvc-book .murvc-book-venue-name { color: var(--mb-muted); font-size: 0.92em; }
         .murvc-book .is-none, .murvc-book .is-closed, .murvc-book .is-cancelled { background: var(--mb-tint); }
         .murvc-book .is-cancelled .murvc-book-state { color: var(--mb-bad); }
