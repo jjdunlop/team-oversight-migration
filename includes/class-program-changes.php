@@ -2557,6 +2557,14 @@ class TeamOversight_Program_Changes {
                 if (!self::went_through($row) || ($row['topup_ts'] !== null && $row['topup_ts'] !== '')) {
                     return array('ok' => false, 'message' => 'That top-up line is already handled.');
                 }
+                // Needs you offers the top-up line only while the club has the session cancelled. A page
+                // drawn before an Undo cancel (or a post naming the top-up line for a session never
+                // cancelled) must not stamp topup_ts, or a later cancel of the session would never list it.
+                $from_variation = intval($row['from_variation']);
+                clean_post_cache($from_variation);
+                if ((string) get_post_meta($from_variation, TeamOversight_Program_Sessions::META_STATE, true) !== 'cancelled') {
+                    return array('ok' => false, 'message' => 'That session isn\'t cancelled now, so there is nothing to top up. Reload the To refund tab.');
+                }
                 $done = $wpdb->query($wpdb->prepare('UPDATE ' . self::table() . ' SET topup_by = %d, topup_ts = %d, updated_ts = %d WHERE id = %d AND topup_ts IS NULL',
                     $actor_id, $now, $now, $change_id));
                 if (intval($done) !== 1) {
