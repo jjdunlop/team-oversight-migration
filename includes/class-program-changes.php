@@ -2562,12 +2562,21 @@ class TeamOversight_Program_Changes {
                 // cancelled) must not stamp topup_ts, or a later cancel of the session would never list it.
                 $from_variation = intval($row['from_variation']);
                 clean_post_cache($from_variation);
+                $not_cancelled = 'That session isn\'t cancelled now, so there is nothing to top up. Reload the To refund tab.';
                 if ((string) get_post_meta($from_variation, TeamOversight_Program_Sessions::META_STATE, true) !== 'cancelled') {
-                    return array('ok' => false, 'message' => 'That session isn\'t cancelled now, so there is nothing to top up. Reload the To refund tab.');
+                    return array('ok' => false, 'message' => $not_cancelled);
                 }
-                $done = $wpdb->query($wpdb->prepare('UPDATE ' . self::table() . ' SET topup_by = %d, topup_ts = %d, updated_ts = %d WHERE id = %d AND topup_ts IS NULL',
-                    $actor_id, $now, $now, $change_id));
+                self::fault('topup_checked', $change_id);
+                // Undo cancel writes the state under the session lock, not this order lock, so the state is
+                // checked again in the write itself: an Undo landing after the read above still stamps nothing.
+                $done = $wpdb->query($wpdb->prepare('UPDATE ' . self::table() . ' SET topup_by = %d, topup_ts = %d, updated_ts = %d WHERE id = %d AND topup_ts IS NULL'
+                    . " AND EXISTS (SELECT 1 FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key = %s AND meta_value = 'cancelled')",
+                    $actor_id, $now, $now, $change_id, $from_variation, TeamOversight_Program_Sessions::META_STATE));
                 if (intval($done) !== 1) {
+                    $again = self::row($change_id);
+                    if (is_array($again) && ($again['topup_ts'] === null || $again['topup_ts'] === '')) {
+                        return array('ok' => false, 'message' => $not_cancelled);
+                    }
                     return array('ok' => false, 'message' => 'That top-up line is already handled.');
                 }
                 self::log_row(self::LOG_TYPE, $row, 'top-up line marked handled by the committee');
