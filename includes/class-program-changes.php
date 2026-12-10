@@ -67,6 +67,10 @@ class TeamOversight_Program_Changes {
     const LOCK_WAIT_COMMITTEE = 10;
     /** A claim older than this with no outcome counts as stopped. */
     const STUCK_SECONDS = 600;
+    /** 2.3.1: the journal's square_refund_id length (Square's refund ids are 73 characters on live). */
+    const SQ_ID_MAX = 255;
+    /** 2.3.1: write_failed()'s once-an-hour mark, + the change id. */
+    const WRITE_FAILED_PREFIX = 'murvc_prog_change_wfail_';
     /** Club Membership → Logs (membership channel). */
     const LOG_TYPE = 'program_changes';
     const ALERT_TYPE = 'program_change_alert';
@@ -215,7 +219,7 @@ class TeamOversight_Program_Changes {
                 step varchar(12) NOT NULL DEFAULT '',
                 snap varchar(60) DEFAULT NULL,
                 refund_id bigint(20) unsigned DEFAULT NULL,
-                square_refund_id varchar(64) DEFAULT NULL,
+                square_refund_id varchar(255) DEFAULT NULL,
                 reason varchar(255) NOT NULL DEFAULT '',
                 created_ts int(10) unsigned NOT NULL DEFAULT 0,
                 updated_ts int(10) unsigned NOT NULL DEFAULT 0,
@@ -1573,7 +1577,30 @@ class TeamOversight_Program_Changes {
         if (isset($data['reason'])) {
             $data['reason'] = self::short_message((string) $data['reason']);
         }
-        return intval($wpdb->update(self::table(), $data, array('id' => intval($change_id), 'state' => (string) $expect)));
+        if (isset($data['square_refund_id']) && is_string($data['square_refund_id'])) {
+            // 2.3.1: Square's refund ids are long (73 characters on live); the column holds SQ_ID_MAX.
+            $data['square_refund_id'] = substr($data['square_refund_id'], 0, self::SQ_ID_MAX);
+        }
+        $done = $wpdb->update(self::table(), $data, array('id' => intval($change_id), 'state' => (string) $expect));
+        if ($done === false) {
+            // 2.3.1: wpdb refuses a whole write it can't store (a value too long for its column) and says
+            // nothing; 2.2.0's Square refund ids left a refunded cancel at refunding that way. Say so, at most
+            // once an hour per change, since the five-minute check tries the same write again.
+            self::write_failed($change_id, $expect, $state, (string) $wpdb->last_error);
+        }
+        return intval($done);
+    }
+
+    /** 2.3.1: one alert an hour per change whose state write the database refused. */
+    private static function write_failed($change_id, $expect, $state, $error) {
+        $key = self::WRITE_FAILED_PREFIX . intval($change_id);
+        if (get_transient($key)) {
+            return;
+        }
+        set_transient($key, 1, HOUR_IN_SECONDS);
+        $row = self::row($change_id);
+        self::alert(is_array($row) ? $row : array('id' => intval($change_id)), 'the site couldn\'t save this change moving from ' . $expect . ' to ' . $state
+            . ' (' . self::short_message($error !== '' ? $error : 'the database refused the write') . '). Tell whoever looks after the site');
     }
 
     /** How far a claimed swap got (took, gave, line). */

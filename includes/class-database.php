@@ -738,6 +738,16 @@ class TeamOversight_Database {
             require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
             dbDelta(TeamOversight_Program_Changes::table_sql());
         }
+        // 2.3.1: Square's refund ids are 73 characters on live, longer than 2.2.0's varchar(64), and wpdb refuses a
+        // whole write holding a value too long for its column, so a member's refunded cancel stayed at refunding.
+        // Widened once (one SHOW COLUMNS per load after that, no ALTER); the five-minute check then settles any
+        // row that was stuck.
+        if (class_exists('TeamOversight_Program_Changes') && $wpdb->get_var("SHOW TABLES LIKE '{$wpdb->prefix}team_program_changes'")) {
+            $sq_col = $wpdb->get_row("SHOW COLUMNS FROM {$wpdb->prefix}team_program_changes LIKE 'square_refund_id'", ARRAY_A);
+            if (is_array($sq_col) && strtolower((string) $sq_col['Type']) === 'varchar(64)') {
+                $wpdb->query("ALTER TABLE {$wpdb->prefix}team_program_changes MODIFY square_refund_id varchar(255) DEFAULT NULL");
+            }
+        }
 
         // 2.1.2: a grant that follows bookings (club decision, 9 Dec 2026) keeps the dates the site last set on it in
         // follow_start / follow_end (NULL = it doesn't follow). Columns only: nothing that exists moves at deploy
