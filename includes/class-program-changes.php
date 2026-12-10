@@ -145,6 +145,8 @@ class TeamOversight_Program_Changes {
     const COMMITTEE_HAS_WORDS = 'This one couldn\'t be refunded automatically. The committee has it.';
     const ASK_COMMITTEE_WORDS = 'Ask the committee.';
     const FINISHING_WORDS = 'This session is cancelled. The committee is finishing the record of it.';
+    /** 2.3.0 (club decision, 10 Dec 2026): the member's own refund was made but the site couldn't record it. */
+    const REFUND_FINISHING_WORDS = 'Your refund went through. The committee is finishing the record of it.';
     const FAILED_WORDS = 'The refund didn\'t go through, so your booking stands. The committee has been told.';
     const UNKNOWN_WORDS = 'We couldn\'t confirm the refund with the card processor, so your booking stands for now. The committee has been told and will check.';
     const MAY_REFUNDED_WORDS = 'Square may already have refunded this line for a member\'s cancel: see Needs you below first';
@@ -2091,7 +2093,8 @@ class TeamOversight_Program_Changes {
             case 'done':
                 return self::answer(true, 'done', 'done', self::cancel_done_words((string) $row['from_date'], intval($row['amount_cents'])), $id);
             case 'unrecorded':
-                return self::answer(true, 'unrecorded', 'unrecorded', self::FINISHING_WORDS, $id);
+                // A $0.00 cancel can be unrecorded too (its place went back): no refund to speak of.
+                return self::answer(true, 'unrecorded', 'unrecorded', intval($row['amount_cents']) > 0 ? self::REFUND_FINISHING_WORDS : self::FINISHING_WORDS, $id);
         }
         return self::answer(false, (string) $row['state'], 'unsettled', self::is_open($row) ? self::COMMITTEE_HAS_WORDS : self::ASK_COMMITTEE_WORDS, $id);
     }
