@@ -1434,15 +1434,15 @@ class TeamOversight_Program_Booking {
             $time = self::group_label($row['slot'], $row['end']);
             $li = '<li class="murvc-book-mine-row" data-item="' . $item_id . '"><div class="murvc-book-mine-info">'
                 . '<strong class="murvc-book-mine-date">' . esc_html($date) . '</strong>'
-                . ($time !== '' ? '<span class="murvc-book-mine-time">' . esc_html($time) . '</span>' : '');
+                . ($time !== '' ? ' <span class="murvc-book-mine-time">' . esc_html($time) . '</span>' : '');
             if ($show_venue && $row['venue'] !== '') {
                 $venue_name = TeamOversight_Venues::name($row['venue']);
                 if ($venue_name !== '') {
-                    $li .= '<span class="murvc-book-venue-name">' . esc_html($venue_name) . '</span>';
+                    $li .= ' <span class="murvc-book-venue-name">' . esc_html($venue_name) . '</span>';
                 }
             }
             if (intval($line['qty']) > 1) {
-                $li .= '<span class="murvc-book-state">' . esc_html('(' . intval($line['qty']) . ' places)') . '</span>';
+                $li .= ' <span class="murvc-book-state">' . esc_html('(' . intval($line['qty']) . ' places)') . '</span>';
             }
             $button = false;
             if ($open['move'] || $open['refund']) {
@@ -1451,13 +1451,13 @@ class TeamOversight_Program_Booking {
                     : array('swap' => false, 'cancel' => false, 'credit' => false, 'late' => false, 'state' => '', 'explain' => true, 'deadline_ts' => 0);
                 $state = TeamOversight_Program_Changes::row_state_words($act['state'], $act['deadline_ts'], isset($facts[$item_id]) ? $facts[$item_id] : null);
                 if ($state !== '') {
-                    $li .= '<span class="murvc-book-mine-state' . (strpos($act['state'], 'club_') === 0 ? ' is-club' : '') . '">' . esc_html($state) . '</span>';
+                    $li .= ' <span class="murvc-book-mine-state' . (strpos($act['state'], 'club_') === 0 ? ' is-club' : '') . '">' . esc_html($state) . '</span>';
                 }
                 $button = $act['swap'] || $act['cancel'] || $act['credit'] || $act['late'] || $act['explain'];
             }
             $li .= '</div>';
             if ($button) {
-                $li .= '<form method="get" action="' . esc_url($url . '#murvc-book-step') . '" class="murvc-book-cant-form">' . self::url_hidden_fields($url)
+                $li .= ' <form method="get" action="' . esc_url($url . '#murvc-book-step') . '" class="murvc-book-cant-form">' . self::url_hidden_fields($url)
                     . '<button type="submit" name="' . self::CANT_ARG . '" value="' . $item_id . '" class="murvc-book-btn murvc-book-btn-secondary murvc-book-cant-btn">'
                     . 'Can\'t make it<span class="murvc-book-sr">' . esc_html(' on ' . $date) . '</span></button></form>';
             }

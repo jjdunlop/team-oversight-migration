@@ -759,18 +759,19 @@ class TeamOversight_Program_Changes {
             $out['state'] = 'line_busy';
             return $out;
         }
-        $swap_code = $move_open ? self::source_problem($key, $f, $setup, $user_id, 'swap') : null;
+        // Layout 5.4: another change going through on the order stops every outcome, so the row
+        // reads its words with no button (a move waits too).
         $cancel_code = $cancel_open ? self::cancel_problem($key, $f, $setup, $user_id) : null;
-        $out['swap'] = $swap_code === '';
-        $out['cancel'] = $cancel_code === '';
-        if ($out['swap'] || $out['cancel']) {
-            return $out;
-        }
         if ($cancel_code === 'order_busy') {
             $out['state'] = 'order_busy';
             return $out;
         }
-        $out['explain'] = true;
+        $swap_code = $move_open ? self::source_problem($key, $f, $setup, $user_id, 'swap') : null;
+        $out['swap'] = $swap_code === '';
+        $out['cancel'] = $cancel_code === '';
+        if (!$out['swap'] && !$out['cancel']) {
+            $out['explain'] = true;
+        }
         return $out;
     }
 
