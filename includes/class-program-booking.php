@@ -2234,7 +2234,8 @@ class TeamOversight_Program_Booking {
             $out .= '<p class="murvc-book-shortcuts">';
             foreach ($links as $range => $label) {
                 $href = add_query_arg(self::view_query($view, array('range' => $range, 'from' => '', 'to' => '')), $url);
-                $out .= '<a class="button murvc-book-secondary' . ($view['range'] === $range ? ' is-current' : '') . '" href="' . esc_url($href) . '">' . esc_html($label) . '</a> ';
+                $out .= '<a class="button murvc-book-secondary' . ($view['range'] === $range ? ' is-current' : '') . '"'
+                    . ($v2 && $view['range'] === $range ? ' aria-current="true"' : '') . ' href="' . esc_url($href) . '">' . esc_html($label) . '</a> ';
             }
             $out .= '</p>';
             // 2.3.0 (layout 3.2): the From/to form folded under Pick your own dates.
@@ -2451,12 +2452,14 @@ class TeamOversight_Program_Booking {
         .murvc-book-v2 .murvc-book-btn-secondary, .murvc-book-v2 .murvc-book-btn-time, .murvc-book-v2 .button.murvc-book-secondary { background: #fff; color: var(--wp--preset--color--accent-2, #1f4e9c); }
         .murvc-book-v2 .murvc-book-shortcuts { display: flex; flex-wrap: wrap; gap: 6px; }
         .murvc-book-v2 .murvc-book-shortcuts .button { margin: 0; }
+        .murvc-book-v2 .murvc-book-shortcuts .button.is-current { background: var(--wp--preset--color--accent-2, #1f4e9c); color: #fff; }
         .murvc-book-v2 .murvc-book-btn-time.is-on { background: var(--wp--preset--color--accent-2, #1f4e9c); color: #fff; }
         .murvc-book-v2 .murvc-book-btn:focus-visible, .murvc-book-v2 .button:focus-visible, .murvc-book-v2 summary:focus-visible, .murvc-book-v2 [tabindex="-1"]:focus-visible { outline: 3px solid var(--wp--preset--color--accent-1, #c8102e); outline-offset: 3px; }
         .murvc-book-v2 .murvc-book-timeset .murvc-book-btn { margin: 0 6px 6px 0; }
         .murvc-book-v2 .is-cart .murvc-book-state { color: var(--mb-muted); font-weight: 400; }
         .murvc-book-v2 .murvc-book-showing { font-weight: 400; margin-left: 4px; }
         .murvc-book-v2 h2 { font-size: 1.4em; line-height: 1.25; margin: 0 0 10px; }
+        .murvc-book-v2 h3 { font-size: 1.15em; line-height: 1.25; }
         .murvc-book-v2 .murvc-book-yours { margin: 0 0 24px; }
         .murvc-book-v2 .murvc-book-yours-sum { margin: 0 0 6px; }
         .murvc-book-v2 .murvc-book-mine-row { flex-wrap: nowrap; justify-content: space-between; gap: 12px; padding: 8px 0; }

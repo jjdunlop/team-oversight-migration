@@ -1654,8 +1654,8 @@ class TeamOversight_Program_Setup {
      * A typed address as it would be stored: '' for empty, the address for
      * an absolute http(s) address on this site's host (home_url()'s, a
      * leading www. ignored on either side; layout 15.4: a page on the site)
-     * that esc_url_raw() leaves as it is, else null (refused). Reads no
-     * option.
+     * that esc_url_raw() leaves as it is, else null (refused). Reads only
+     * the site's address (home_url()), never the stored contact option.
      */
     public static function clean_contact_url($url) {
         $url = trim((string) $url);

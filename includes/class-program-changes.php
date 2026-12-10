@@ -764,7 +764,8 @@ class TeamOversight_Program_Changes {
         // Layout 5.4: another change going through on the order stops every outcome, so the row
         // reads its words with no button (a move waits too).
         $cancel_code = $cancel_open ? self::cancel_problem($key, $f, $setup, $user_id) : null;
-        if ($cancel_code === 'order_busy') {
+        // A line whose own refund failed before reads no money rule (cancel_claimed), so the order is asked here.
+        if ($cancel_code === 'order_busy' || ($cancel_code === 'cancel_claimed' && self::order_going_through(intval($f['order_id'])))) {
             $out['state'] = 'order_busy';
             return $out;
         }
@@ -914,14 +915,16 @@ class TeamOversight_Program_Changes {
             $out['from'] = intval($f['variation_id']);
             $out['deadline_ts'] = self::change_deadline_ts($setup, $row);
         }
-        // 2.3.0 check: a cancel claimed before stops the screen only while it is going through or
-        // went through. A failed row (no money moved, the booking stands) or an unknown one the
-        // committee has handled never blocks a move (rule 9), so the screen carries on: Move as
-        // usual, Refund now Not available with CLAIMED_BEFORE_WORDS.
+        // 2.3.0 check: a cancel claimed before stops the screen while it is going through, went
+        // through, or is unknown and not yet handled (the committee has it). A failed row (no money
+        // moved, the booking stands) or an unknown one the committee has handled never blocks a move
+        // (rule 9), so the screen carries on: Move as usual, Refund now Not available with
+        // CLAIMED_BEFORE_WORDS.
         $existing = self::cancel_row_of($f);
         $claimed_before = false;
         if (is_array($existing) && !in_array((string) $existing['state'], array('refused', 'busy'), true)) {
-            if (in_array((string) $existing['state'], array('claimed', 'refunding', 'done', 'unrecorded'), true)) {
+            if (in_array((string) $existing['state'], array('claimed', 'refunding', 'done', 'unrecorded'), true)
+                || ((string) $existing['state'] === 'unknown' && self::is_open($existing))) {
                 return $stop('cancel_claimed', self::existing_cancel_answer($existing)['message']);
             }
             $claimed_before = true;
@@ -941,8 +944,8 @@ class TeamOversight_Program_Changes {
         // Another change going through on the order stops every outcome (layout 5.4). Another
         // line's refund left with the committee (order_unsettled) stops Refund now only: a move
         // touches no money, and swap_line() takes it (2.3.0 check, as 2.2.0 did).
-        if (is_array($money) && $money['code'] === 'order_busy') {
-            return $stop($money['code']);
+        if ((is_array($money) && $money['code'] === 'order_busy') || ($claimed_before && self::order_going_through(intval($f['order_id'])))) {
+            return $stop('order_busy');
         }
         if ($open['refund'] && $claimed_before) {
             $money = array('code' => 'cancel_claimed', 'r' => 0, 'w' => null, 'paid' => 0);
@@ -2053,6 +2056,16 @@ class TeamOversight_Program_Changes {
             $out['offer_change'] = true;
         }
         return $out;
+    }
+
+    /** 2.3.0 check: whether a change on the order is going through (a claimed or refunding row, cancel_money()'s rule 12 first half). */
+    private static function order_going_through($order_id) {
+        foreach (self::rows_for_order(intval($order_id)) as $r) {
+            if ($r['state'] === 'claimed' || $r['state'] === 'refunding') {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** The line's cancel row (claim key cancel|ITEM) from its read_lines() facts, or null. */
