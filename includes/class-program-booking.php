@@ -1676,7 +1676,7 @@ class TeamOversight_Program_Booking {
             $cost = self::money_text(intval($f['kept_cost']));
             $holds = self::money_text(intval($f['order_paid']));
             return $first . ' The ' . $kept . ' now cost ' . $cost
-                . (intval($f['kept_cost']) > intval($f['order_paid']) ? ', more than the ' . $holds . ' the order still holds' : ', all the order still holds')
+                . (intval($f['kept_cost']) > intval($f['order_paid']) ? ', more than the ' . $holds . ' the order still holds' : ', which is everything the order still holds')
                 . ', so there\'s nothing to give back.';
         }
         if ($pct_after < $pct && $pct_after > 0) {
@@ -2446,14 +2446,17 @@ class TeamOversight_Program_Booking {
         .murvc-book .murvc-book-change h2 { margin-top: 0; }
         .murvc-book .murvc-book-change .murvc-book-keep { margin-left: 10px; }
         .murvc-book-v2 .murvc-book-sr { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-        .murvc-book-v2 .murvc-book-btn, .murvc-book-v2 a.murvc-book-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; padding: 0.45em 1.1em; border: 2px solid var(--wp--preset--color--accent-2, #1f4e9c); border-radius: 6px; background: var(--wp--preset--color--accent-2, #1f4e9c); color: #fff; font-weight: 700; font-size: 1em; line-height: 1.25; text-decoration: none; text-transform: none; letter-spacing: normal; box-shadow: none; cursor: pointer; }
-        .murvc-book-v2 .murvc-book-btn:hover, .murvc-book-v2 .murvc-book-btn:focus { background: var(--wp--preset--color--accent-3, #0f2a52); border-color: var(--wp--preset--color--accent-3, #0f2a52); color: #fff; }
-        .murvc-book-v2 .murvc-book-btn-secondary, .murvc-book-v2 .murvc-book-btn-time { background: #fff; color: var(--wp--preset--color--accent-2, #1f4e9c); }
+        .murvc-book-v2 .murvc-book-btn, .murvc-book-v2 a.murvc-book-btn, .murvc-book-v2 .button.murvc-book-submit, .murvc-book-v2 .button.murvc-book-secondary { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; padding: 0.45em 1.1em; border: 2px solid var(--wp--preset--color--accent-2, #1f4e9c); border-radius: 6px; background: var(--wp--preset--color--accent-2, #1f4e9c); color: #fff; font-weight: 700; font-size: 1em; line-height: 1.25; text-decoration: none; text-transform: none; letter-spacing: normal; box-shadow: none; cursor: pointer; }
+        .murvc-book-v2 .murvc-book-btn:hover, .murvc-book-v2 .murvc-book-btn:focus, .murvc-book-v2 .button.murvc-book-submit:hover, .murvc-book-v2 .button.murvc-book-submit:focus, .murvc-book-v2 .button.murvc-book-secondary:hover, .murvc-book-v2 .button.murvc-book-secondary:focus { background: var(--wp--preset--color--accent-3, #0f2a52); border-color: var(--wp--preset--color--accent-3, #0f2a52); color: #fff; }
+        .murvc-book-v2 .murvc-book-btn-secondary, .murvc-book-v2 .murvc-book-btn-time, .murvc-book-v2 .button.murvc-book-secondary { background: #fff; color: var(--wp--preset--color--accent-2, #1f4e9c); }
+        .murvc-book-v2 .murvc-book-shortcuts { display: flex; flex-wrap: wrap; gap: 6px; }
+        .murvc-book-v2 .murvc-book-shortcuts .button { margin: 0; }
         .murvc-book-v2 .murvc-book-btn-time.is-on { background: var(--wp--preset--color--accent-2, #1f4e9c); color: #fff; }
-        .murvc-book-v2 .murvc-book-btn:focus-visible, .murvc-book-v2 summary:focus-visible, .murvc-book-v2 [tabindex="-1"]:focus-visible { outline: 3px solid var(--wp--preset--color--accent-1, #c8102e); outline-offset: 3px; }
+        .murvc-book-v2 .murvc-book-btn:focus-visible, .murvc-book-v2 .button:focus-visible, .murvc-book-v2 summary:focus-visible, .murvc-book-v2 [tabindex="-1"]:focus-visible { outline: 3px solid var(--wp--preset--color--accent-1, #c8102e); outline-offset: 3px; }
         .murvc-book-v2 .murvc-book-timeset .murvc-book-btn { margin: 0 6px 6px 0; }
         .murvc-book-v2 .is-cart .murvc-book-state { color: var(--mb-muted); font-weight: 400; }
         .murvc-book-v2 .murvc-book-showing { font-weight: 400; margin-left: 4px; }
+        .murvc-book-v2 h2 { font-size: 1.4em; line-height: 1.25; margin: 0 0 10px; }
         .murvc-book-v2 .murvc-book-yours { margin: 0 0 24px; }
         .murvc-book-v2 .murvc-book-yours-sum { margin: 0 0 6px; }
         .murvc-book-v2 .murvc-book-mine-row { flex-wrap: nowrap; justify-content: space-between; gap: 12px; padding: 8px 0; }
@@ -2471,7 +2474,10 @@ class TeamOversight_Program_Booking {
         .murvc-book-v2 .murvc-book-callout p { margin: 0 0 8px; }
         .murvc-book-v2 .murvc-book-callout p:last-child { margin-bottom: 0; }
         .murvc-book-v2 .murvc-book-pickdates { margin: 0 0 10px; }
-        .murvc-book-v2 .murvc-book-pickdates summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; font-weight: 600; }
+        .murvc-book-v2 .murvc-book-pickdates summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; font-weight: 600; color: var(--wp--preset--color--accent-2, #1f4e9c); }
+        .murvc-book-v2 .murvc-book-pickdates summary::before { content: ""; display: inline-block; width: 0; height: 0; margin-right: 10px; border-style: solid; border-width: 6px 0 6px 9px; border-color: transparent transparent transparent currentColor; transition: transform 0.15s; }
+        .murvc-book-v2 .murvc-book-pickdates[open] summary::before { transform: rotate(90deg); }
+        .murvc-book-v2 .murvc-book-pickdates summary::-webkit-details-marker { display: none; }
         .murvc-book-v2 .murvc-book-step h2 { margin-top: 0; }
         .murvc-book-v2 .murvc-book-opts { display: grid; grid-template-columns: 1fr; gap: 14px; margin: 14px 0; }
         @media (min-width: 720px) { .murvc-book-v2 .murvc-book-opts { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); } }
