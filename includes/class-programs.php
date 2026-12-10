@@ -3285,6 +3285,13 @@ class TeamOversight_Programs {
                 </p>
             </form>
 
+            <?php
+            // 2.3.0: the Book page's Contact the committee link (its own form and admin-post).
+            if (class_exists('TeamOversight_Program_Setup') && method_exists('TeamOversight_Program_Setup', 'contact_box')) {
+                echo TeamOversight_Program_Setup::contact_box();
+            }
+            ?>
+
             <div style="background: #fff; border: 1px solid #ccd0d4; padding: 15px 20px; max-width: 720px; margin-top: 20px;">
                 <h2 style="margin-top: 0;">Front-end page</h2>
                 <p>Put <code>[session_attendance]</code> on a page for supervisors. Lock it to one program with <code>[session_attendance program="mixed-dev"]</code>.</p>

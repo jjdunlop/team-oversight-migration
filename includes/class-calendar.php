@@ -1645,8 +1645,9 @@ class TeamOversight_Calendar {
     /**
      * 2.2.0 (spec 4.1): before Reminders, one line per Club Program where
      * the account has a paid session from today on and a member change is
-     * open to it, linking to that program's Book page and naming only the
-     * open actions (TeamOversight_Program_Changes::calendar_lines()); ''
+     * open to it, linking to that program's Book page (2.3.0: "NAME: can't
+     * make a session? Press Can't make it on its Book page.",
+     * TeamOversight_Program_Changes::calendar_lines()); ''
      * when there is none. Never an action itself.
      */
     private static function program_lines_card($uid) {
@@ -1663,7 +1664,9 @@ class TeamOversight_Calendar {
         }
         $html = '<div class="murvc-cal-card murvc-cal-programs"><h2>' . esc_html('Your sessions') . '</h2>';
         foreach ($lines as $line) {
-            $html .= '<p>' . esc_html($line['name'] . ': ' . $line['what'] . ' a session on its ')
+            // 2.3.0 (layout 6.2): one sentence for every open outcome.
+            $words = defined('TeamOversight_Program_Changes::CALENDAR_LINE_WORDS') ? TeamOversight_Program_Changes::CALENDAR_LINE_WORDS : $line['what'] . ' a session on its';
+            $html .= '<p>' . esc_html($line['name'] . ': ' . $words . ' ')
                 . '<a href="' . esc_url($line['url']) . '">Book page</a>.</p>';
         }
         return $html . '</div>';

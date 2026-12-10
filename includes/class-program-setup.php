@@ -1626,6 +1626,130 @@ class TeamOversight_Program_Setup {
         }
         self::$registered = true;
         add_action('admin_post_murvc_program_setup', array(__CLASS__, 'handle_admin_post'));
+        add_action('admin_post_' . self::CONTACT_ACTION, array(__CLASS__, 'handle_contact_post'));
+    }
+
+    // ------------------------------------------------------------------
+    // 2.3.0 (book-page-layout.md 5.3, 9, 15.4): Contact the committee.
+    // ------------------------------------------------------------------
+
+    /** One club-wide address (array(url)), autoload off, no user id (nothing for the account merge). */
+    const CONTACT_OPTION = 'team_oversight_program_contact';
+    const CONTACT_ACTION = 'murvc_program_contact';
+    const CONTACT_FLASH_PREFIX = 'murvc_program_contact_flash_';
+    const CONTACT_URL_MAX = 500;
+    const CONTACT_URL_REFUSAL = 'Type the full address of the page, starting with https://, or leave it empty.';
+
+    /**
+     * The Contact the committee link the Book page draws after every Ask
+     * the committee sentence; '' while it isn't set (no link is drawn).
+     */
+    public static function contact_url() {
+        $stored = get_option(self::CONTACT_OPTION, array());
+        $url = (is_array($stored) && isset($stored['url']) && is_string($stored['url'])) ? $stored['url'] : '';
+        return ($url !== '' && self::clean_contact_url($url) === $url) ? $url : '';
+    }
+
+    /**
+     * A typed address as it would be stored: '' for empty, the address for
+     * an absolute http(s) address with a host that esc_url_raw() leaves as it
+     * is, else null (refused). Pure.
+     */
+    public static function clean_contact_url($url) {
+        $url = trim((string) $url);
+        if ($url === '') {
+            return '';
+        }
+        if (strlen($url) > self::CONTACT_URL_MAX || preg_match('/\s/', $url)) {
+            return null;
+        }
+        $parts = wp_parse_url($url);
+        if (!is_array($parts) || !isset($parts['scheme'], $parts['host']) || !in_array(strtolower($parts['scheme']), array('http', 'https'), true) || $parts['host'] === '') {
+            return null;
+        }
+        return esc_url_raw($url, array('http', 'https')) === $url ? $url : null;
+    }
+
+    /**
+     * The one writer (administrators): under the setup lock, the stored
+     * row read fresh, written (autoload off) only when it changes, read
+     * back, one program_setup log line. array(ok, errors, changed, url).
+     */
+    public static function save_contact($url, $actor_id) {
+        if (!user_can(intval($actor_id), 'manage_options')) {
+            return array('ok' => false, 'errors' => array('Only administrators can change this.'), 'changed' => false, 'url' => '');
+        }
+        $clean = self::clean_contact_url($url);
+        if ($clean === null) {
+            return array('ok' => false, 'errors' => array(self::CONTACT_URL_REFUSAL), 'changed' => false, 'url' => '');
+        }
+        $result = self::locked(function () use ($clean) {
+            $stored = self::read_option_fresh(self::CONTACT_OPTION);
+            if ($stored === null) {
+                return array('ok' => false, 'errors' => array(self::READ_REFUSAL));
+            }
+            $old = (isset($stored['url']) && is_string($stored['url'])) ? $stored['url'] : '';
+            if ($old === $clean) {
+                return array('ok' => true, 'errors' => array(), 'changed' => false, 'url' => $clean);
+            }
+            $stored['url'] = $clean;
+            update_option(self::CONTACT_OPTION, $stored, false);
+            wp_cache_delete(self::CONTACT_OPTION, 'options');
+            $back = self::read_option_fresh(self::CONTACT_OPTION);
+            if (!is_array($back) || !isset($back['url']) || $back['url'] !== $clean) {
+                return array('ok' => false, 'errors' => array('The link couldn\'t be saved. Reload and try again.'));
+            }
+            TeamOversight_Log::add(self::LOG_TYPE, $clean === ''
+                ? 'Club Programs: the Contact the committee link was removed (was ' . $old . ').'
+                : 'Club Programs: the Contact the committee link is now ' . $clean . ($old !== '' ? ' (was ' . $old . ').' : '.'));
+            return array('ok' => true, 'errors' => array(), 'changed' => true, 'url' => $clean);
+        });
+        return array_merge(array('ok' => false, 'errors' => array(), 'changed' => false, 'url' => ''), $result);
+    }
+
+    /** admin-post murvc_program_contact: manage_options, the nonce, save_contact(), back to Settings. */
+    public static function handle_contact_post() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Insufficient permissions.');
+        }
+        check_admin_referer(self::CONTACT_ACTION);
+        $typed = isset($_POST['contact_url']) && is_scalar($_POST['contact_url']) ? trim((string) wp_unslash($_POST['contact_url'])) : '';
+        $result = self::save_contact($typed, get_current_user_id());
+        set_transient(self::CONTACT_FLASH_PREFIX . get_current_user_id(), array(
+            'ok' => !empty($result['ok']),
+            'errors' => $result['errors'],
+            'changed' => !empty($result['changed']),
+            'typed' => empty($result['ok']) ? substr($typed, 0, self::CONTACT_URL_MAX) : null,
+        ), 300);
+        wp_safe_redirect(admin_url('admin.php?page=club-programs-settings') . '#program-contact');
+        exit;
+    }
+
+    /** The Club Programs > Settings box (administrators); its flash is used up here. */
+    public static function contact_box() {
+        if (!current_user_can('manage_options')) {
+            return '';
+        }
+        $name = self::CONTACT_FLASH_PREFIX . get_current_user_id();
+        $flash = get_transient($name);
+        if (is_array($flash)) {
+            delete_transient($name);
+        }
+        $value = (is_array($flash) && isset($flash['typed']) && is_string($flash['typed'])) ? $flash['typed'] : self::contact_url();
+        $out = '<div id="program-contact" style="background: #fff; border: 1px solid #ccd0d4; padding: 15px 20px; max-width: 720px; margin-top: 20px;">'
+            . '<h2 style="margin-top: 0;">Contact the committee</h2>';
+        if (is_array($flash)) {
+            $words = !empty($flash['ok']) ? (!empty($flash['changed']) ? 'Saved.' : 'Nothing changed.') : implode(' ', array_map('strval', (array) $flash['errors']));
+            $out .= '<div class="notice ' . (!empty($flash['ok']) ? 'notice-success' : 'notice-error') . ' inline"><p>' . esc_html($words) . '</p></div>';
+        }
+        $out .= '<p>The Book page puts a Contact the committee link after every sentence that asks a member to ask the committee (a late change, a booking it can\'t change). Leave it empty for no link.</p>'
+            . '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">'
+            . '<p><label for="murvc-program-contact-url"><strong>Contact page address</strong></label><br>'
+            . '<input type="url" id="murvc-program-contact-url" name="contact_url" class="regular-text" maxlength="' . self::CONTACT_URL_MAX . '" value="' . esc_attr($value) . '" placeholder="https://"></p>'
+            . '<input type="hidden" name="action" value="' . esc_attr(self::CONTACT_ACTION) . '">'
+            . wp_nonce_field(self::CONTACT_ACTION, '_wpnonce', true, false)
+            . '<p><button type="submit" class="button button-primary">Save the link</button></p></form></div>';
+        return $out;
     }
 
     private static function program_name($key, $program = null) {

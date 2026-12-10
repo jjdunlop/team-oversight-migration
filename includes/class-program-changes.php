@@ -113,7 +113,19 @@ class TeamOversight_Program_Changes {
     const FILLED_WORDS = 'That session has just filled.';
     const PRICE_WORDS = 'That session is a different price, so your booking can\'t move there. Cancel this one and book it instead.';
     const TARGET_CANCELLED_WORDS = 'That session has been cancelled.';
-    const CLUB_CANCELLED_WORDS = 'The club cancelled this session, so it can\'t be changed here. The committee handles refunds for cancelled sessions.';
+    // 2.3.0 (layout 4.3): a session the club cancelled, on its Your bookings row and as the
+    // refusal of a post on it (2.2.0's CLUB_CANCELLED_WORDS is gone). club_guests and
+    // club_no_price read as the committee row while Credits aren't built.
+    const CLUB_COMMITTEE_WORDS = 'The club cancelled this session. The committee will refund it to your card.';
+    const CLUB_PART_WORDS = 'The club cancelled this session. It already has a refund on it, so the committee will refund the rest to your card.';
+    // 2.3.0 (layout 5.3, 5.4, 9): the Can't make it screen.
+    const UNSETTLED_SCREEN_WORDS = 'Another change on this order is with the committee. Ask the committee about this booking.';
+    const NOT_HERE_WORDS = 'This booking can\'t be changed here. Ask the committee about it.';
+    const REFUNDED_MOVE_WORDS = 'This booking has a refund on it, so it can\'t move.';
+    const LATE_ASK_WORDS = 'Sick or injured? Ask the committee about it.';
+    const PAUSED_WORDS = 'Changes are paused while bookings are closed.';
+    // 2.3.0 (layout 6.2, before Credits): the My calendar line, "NAME: " before it and "Book page." after.
+    const CALENDAR_LINE_WORDS = 'can\'t make a session? Press Can\'t make it on its';
     const UNDONE_WORDS = 'That didn\'t work, and your booking is as it was.';
     const PART_WAY_WORDS = 'Something went wrong part way. The committee has been told.';
     const NO_TARGET_WORDS = 'No other session can take this booking right now.';
@@ -126,6 +138,7 @@ class TeamOversight_Program_Changes {
     const SQUARE_GATEWAY = 'square_credit_card';
     const SQ_META = '_wc_square_credit_card_';
     /** A cancel refused with these codes goes back to the Cancel view (the new figure on screen). */
+    // 2.3.0: a cancel refused with these codes answers back 'cant' (the Can't make it screen again).
     const CANCEL_VIEW_CODES = array('amount_changed');
     const COMMITTEE_HAS_WORDS = 'This one couldn\'t be refunded automatically. The committee has it.';
     const ASK_COMMITTEE_WORDS = 'Ask the committee.';
@@ -638,16 +651,136 @@ class TeamOversight_Program_Changes {
     }
 
     /**
-     * Spec 4.1: what a Your bookings row offers. array(swap, cancel,
-     * reason): swap true draws the Change link (3.3 passed), cancel true the
-     * Cancel link (3.3 and 3.6 passed; the figure isn't shown in the list);
-     * when neither shows while an action is open to the account, one short
-     * reason: Changes closed, Changed 3 times, the line's going through
-     * words, the order's going through words (3.6 rule 12 on a claimed or
-     * refunding row), else Ask the committee to change this one (to cancel
-     * this one when only Cancel is open). With no action open, nothing.
+     * 2.3.0 (layout 3.4, 3.6; engine D13): which of the Can't make it
+     * outcomes are open to this account on this program: move (the Change
+     * switch open to it and swap_limit above 0), refund (the Cancel switch)
+     * and credit (always false until Credits are built). With $selling the
+     * journal, the program bookable and selling are asked too (as the
+     * writers ask); without it only the switches, for the read-only page
+     * while bookings are paused. $user_id 0 (signed out): what is open to
+     * every member (mode On), for the changes line.
      */
-    public static function line_actions($key, array $f, array $setup, $user_id, $swap_open, $cancel_open = false) {
+    public static function open_outcomes($key, $user_id, $selling = true) {
+        $out = array('move' => false, 'refund' => false, 'credit' => false);
+        $key = (string) $key;
+        $user_id = intval($user_id);
+        if (!class_exists('TeamOversight_Program_Setup') || !class_exists('TeamOversight_Program_Booking') || !self::table_exists()) {
+            return $out;
+        }
+        if ($selling && (!TeamOversight_Program_Booking::bookable($key) || !TeamOversight_Program_Sessions::selling($key))) {
+            return $out;
+        }
+        $setup = TeamOversight_Program_Setup::get($key);
+        $limit = isset($setup['swap_limit']) ? max(0, intval($setup['swap_limit'])) : 3;
+        if ($user_id > 0) {
+            $out['move'] = $limit > 0 && self::open_to($key, 'swap', $user_id);
+            $out['refund'] = self::open_to($key, 'cancel', $user_id);
+        } else {
+            $out['move'] = $limit > 0 && isset($setup['swap_mode']) && $setup['swap_mode'] === 'on';
+            $out['refund'] = isset($setup['cancel_mode']) && $setup['cancel_mode'] === 'on';
+        }
+        return $out;
+    }
+
+    /**
+     * 2.3.0 (layout 3.4, 9): the hours before a session that changes close,
+     * as change_words() reads them (the larger of change_hours and, for a
+     * cut-off N hours before, close_hours).
+     */
+    public static function change_hours(array $setup) {
+        $hours = isset($setup['change_hours']) ? max(0, intval($setup['change_hours'])) : 24;
+        $close_at = (isset($setup['close_at']) && in_array($setup['close_at'], array('before', 'start', 'end', 'day'), true)) ? $setup['close_at'] : 'day';
+        if ($close_at === 'before') {
+            $hours = max($hours, isset($setup['close_hours']) ? max(0, intval($setup['close_hours'])) : 0);
+        }
+        return $hours;
+    }
+
+    /**
+     * 2.3.0 (layout 4.3): the row state of a line on a session the club
+     * cancelled: club_part when the line already has a refund on it, else
+     * club_committee. club_waiting, club_guests and club_no_price need
+     * Credits (a later stage); until then those lines read as the committee's.
+     */
+    public static function club_row_state($f) {
+        return (is_array($f) && isset($f['refund']) && $f['refund'] !== null) ? 'club_part' : 'club_committee';
+    }
+
+    /** 2.3.0 (layout 4.3): a club row state's words (the committee's for anything else). */
+    public static function club_row_words($f) {
+        return self::club_row_state($f) === 'club_part' ? self::CLUB_PART_WORDS : self::CLUB_COMMITTEE_WORDS;
+    }
+
+    /**
+     * 2.3.0 (engine section 11; layout 4.2, 4.3): what a Your bookings row
+     * offers. array(swap, cancel, credit, late, state, explain, deadline_ts):
+     *
+     * - swap: Move passes (the switch open, swap_limit above 0, 3.3 for
+     *   swap); cancel: Refund now passes (3.3 and 3.6); credit: always false
+     *   until Credits are built ($credit_open is read for nothing else).
+     * - late: the first rule the line fails is the deadline
+     *   (source_problem(..., 'cancel') === 'deadline') and the session hasn't
+     *   started, while an outcome is open.
+     * - state: '' or a row-state code: closed (with deadline_ts), started,
+     *   line_busy, order_busy, club_committee, club_part.
+     * - explain: no flag is true and the row has no state that takes the
+     *   button away, while an outcome is open: the Can't make it screen says
+     *   why in full (the layout names qty, ticked, stock and unsettled; the
+     *   page also draws the button for the Not available cards and the other
+     *   whole-screen reasons, so a member always learns why).
+     *
+     * With no outcome open every flag is false and state ''.
+     */
+    public static function line_actions($key, array $f, array $setup, $user_id, $swap_open, $cancel_open = false, $credit_open = false) {
+        $out = array('swap' => false, 'cancel' => false, 'credit' => false, 'late' => false, 'state' => '', 'explain' => false, 'deadline_ts' => 0);
+        $limit = isset($setup['swap_limit']) ? max(0, intval($setup['swap_limit'])) : 3;
+        $move_open = $swap_open && $limit > 0;
+        if (!$move_open && !$cancel_open) {
+            return $out;
+        }
+        $base = self::source_problem($key, $f, $setup, $user_id, 'cancel');
+        if ($base === 'club_cancelled') {
+            $out['state'] = self::club_row_state($f);
+            return $out;
+        }
+        if ($base === 'deadline') {
+            $row = is_array($f['row']) ? $f['row'] : array();
+            $start = TeamOversight_Program_Sessions::start_ts(isset($row['date']) ? (string) $row['date'] : '', isset($row['slot']) ? (string) $row['slot'] : '');
+            if ($start <= 0 || $start <= time()) {
+                $out['state'] = 'started';
+                return $out;
+            }
+            $out['state'] = 'closed';
+            $out['late'] = true;
+            $out['deadline_ts'] = self::change_deadline_ts($setup, $row);
+            return $out;
+        }
+        if ($base === 'going_through') {
+            $out['state'] = 'line_busy';
+            return $out;
+        }
+        $swap_code = $move_open ? self::source_problem($key, $f, $setup, $user_id, 'swap') : null;
+        $cancel_code = $cancel_open ? self::cancel_problem($key, $f, $setup, $user_id) : null;
+        $out['swap'] = $swap_code === '';
+        $out['cancel'] = $cancel_code === '';
+        if ($out['swap'] || $out['cancel']) {
+            return $out;
+        }
+        if ($cancel_code === 'order_busy') {
+            $out['state'] = 'order_busy';
+            return $out;
+        }
+        $out['explain'] = true;
+        return $out;
+    }
+
+    /**
+     * 2.2.0's row rule (array(swap, cancel, reason)), kept for the Book page
+     * drawn as 2.2.0's while no Can't make it outcome is open to the account
+     * (the Change switch open with swap_limit 0 is the only way a switch is
+     * open then). The new layout reads line_actions().
+     */
+    public static function line_actions_classic($key, array $f, array $setup, $user_id, $swap_open, $cancel_open = false) {
         if (!$swap_open && !$cancel_open) {
             return array('swap' => false, 'cancel' => false, 'reason' => '');
         }
@@ -674,12 +807,199 @@ class TeamOversight_Program_Changes {
     }
 
     /**
+     * 2.3.0 (layout 4.2): a row state's words ('' for none). closed reads
+     * "Changes closed Sat 20 Feb, 5:00pm" from the line's deadline.
+     */
+    public static function row_state_words($state, $deadline_ts = 0, $f = null) {
+        switch ((string) $state) {
+            case 'closed':
+                $ts = intval($deadline_ts);
+                return $ts > 0 ? 'Changes closed ' . wp_date('D j M', $ts) . ', ' . TeamOversight_Program_Sessions::time_label(wp_date('H:i', $ts)) : self::CLOSED_ROW_WORDS;
+            case 'started':
+                return TeamOversight_Program_Booking::STARTED_WORDS;
+            case 'line_busy':
+                return self::LINE_BUSY_WORDS;
+            case 'order_busy':
+                return self::ORDER_BUSY_ROW_WORDS;
+            case 'club_committee':
+                return self::CLUB_COMMITTEE_WORDS;
+            case 'club_part':
+                return self::CLUB_PART_WORDS;
+        }
+        return '';
+    }
+
+    /**
+     * 2.3.0 (layout 5.4): the words of a code that stops every outcome on
+     * the Can't make it screen ('' for a code that doesn't).
+     */
+    public static function screen_words($code, $f = null) {
+        switch ((string) $code) {
+            case 'switch_off':
+                return self::SWITCH_OFF_WORDS;
+            case 'not_yours':
+            case 'other_program':
+                return self::NOT_YOURS_WORDS;
+            case 'going_through':
+                return self::LINE_BUSY_WORDS;
+            case 'order_busy':
+                return self::ORDER_BUSY_ROW_WORDS;
+            case 'unsettled':
+            case 'order_unsettled':
+                return self::UNSETTLED_SCREEN_WORDS;
+            case 'qty':
+                return 'This booking is for ' . (is_array($f) ? max(2, intval($f['qty'])) : 2) . ' places. The committee changes bookings with guests: ask them.';
+            case 'ticked':
+            case 'stock':
+            case 'no_session':
+            case 'not_paid':
+            case 'not_current':
+                return self::NOT_HERE_WORDS;
+            case 'club_cancelled':
+                return self::club_row_words($f);
+            case 'deadline':
+                return self::problem_words('deadline');
+        }
+        return '';
+    }
+
+    /**
+     * 2.3.0 (engine section 11; layout 5): what the Can't make it screen
+     * (?cant=ITEM) draws for one line. array(
+     *   code, problem: a code that stops every outcome and its words (5.4),
+     *     '' when the screen draws its cards;
+     *   late: past the change deadline and not started (layout 9);
+     *   item_id, from, row (the session, with end), deadline_ts,
+     *   paid (cents, the line's own incl. GST), line_pct (the line's tier
+     *     when it was bought), credit_booked (false), credit_from (''),
+     *   order_id, order_count and order_pct (the order's sessions not fully
+     *     refunded, and its discount, now), order_has_credits (false),
+     *   moves (the line's moves so far),
+     *   outcomes: move and refund, each only while open to the account:
+     *     move: open, code (no_target, last_session, limit, refunded),
+     *       left (moves left now), targets (count);
+     *     refund: open, code (3.6's, refused), r, button, count_now,
+     *       count_after, pct, pct_after, kept_cost, order_paid
+     *       (withdrawal()'s paid: what the order still holds), compare (less,
+     *       same, more: r against paid), last_line.
+     * ). Reads only; the figure is worked out fresh and posted back as shown.
+     */
+    public static function options_view($key, $item_id, $user_id) {
+        $out = array('code' => '', 'problem' => '', 'late' => false, 'item_id' => intval($item_id), 'from' => 0, 'row' => null, 'deadline_ts' => 0,
+            'paid' => 0, 'line_pct' => 0, 'credit_booked' => false, 'credit_from' => '', 'order_id' => 0, 'order_count' => 0, 'order_pct' => 0,
+            'order_has_credits' => false, 'moves' => 0, 'outcomes' => array());
+        $key = (string) $key;
+        $user_id = intval($user_id);
+        $stop = function ($code, $words = null) use (&$out) {
+            $out['code'] = (string) $code;
+            $out['problem'] = $words !== null ? (string) $words : self::screen_words($code);
+            return $out;
+        };
+        $open = self::open_outcomes($key, $user_id);
+        if (!$open['move'] && !$open['refund']) {
+            return $stop('switch_off');
+        }
+        $setup = TeamOversight_Program_Setup::get($key);
+        $f = self::line_facts($item_id);
+        if (!is_array($f) || intval($f['customer']) !== $user_id) {
+            return $stop('not_yours');
+        }
+        if (is_array($f['row'])) {
+            $row = $f['row'];
+            $row['end'] = TeamOversight_Program_Sessions::session_end($row);
+            $out['row'] = $row;
+            $out['from'] = intval($f['variation_id']);
+            $out['deadline_ts'] = self::change_deadline_ts($setup, $row);
+        }
+        $existing = self::cancel_row_of($f);
+        if (is_array($existing) && !in_array((string) $existing['state'], array('refused', 'busy'), true)) {
+            return $stop('cancel_claimed', self::existing_cancel_answer($existing)['message']);
+        }
+        $base = self::source_problem($key, $f, $setup, $user_id, 'cancel');
+        if ($base === 'deadline' && is_array($out['row'])) {
+            $start = TeamOversight_Program_Sessions::start_ts((string) $out['row']['date'], (string) $out['row']['slot']);
+            if ($start > time()) {
+                $out['late'] = true;
+                return $out;
+            }
+        }
+        if ($base !== '') {
+            return $stop($base, self::screen_words($base, $f));
+        }
+        $money = $open['refund'] ? self::cancel_money($key, $f) : null;
+        if (is_array($money) && in_array($money['code'], array('order_busy', 'order_unsettled'), true)) {
+            return $stop($money['code']);
+        }
+        $item = $f['item'];
+        $order = $f['order'];
+        $out['paid'] = self::cents((float) $item->get_total() + (float) $item->get_total_tax());
+        $out['line_pct'] = max(0, intval($item->get_meta(TeamOversight_Program_Booking::META_PCT, true)));
+        $out['order_id'] = intval($f['order_id']);
+        $out['moves'] = count($f['swaps']);
+        $now = TeamOversight_Program_Booking::withdrawal($order, $key, array());
+        $out['order_count'] = intval($now['kept_count']);
+        $out['order_pct'] = intval($now['pct']);
+        if ($open['move']) {
+            $limit = isset($setup['swap_limit']) ? max(0, intval($setup['swap_limit'])) : 3;
+            $code = self::source_problem($key, $f, $setup, $user_id, 'swap');
+            $targets = $code === '' ? self::swap_targets($key, $f, $setup, $user_id) : array();
+            if ($code === '' && empty($targets)) {
+                $code = self::other_session_ahead($f) ? 'no_target' : 'last_session';
+            }
+            $out['outcomes']['move'] = array('open' => $code === '', 'code' => $code, 'left' => max(0, $limit - $out['moves']), 'targets' => count($targets));
+        }
+        if ($open['refund']) {
+            $w = is_array($money['w']) ? $money['w'] : array('kept_count' => 0, 'pct' => 0, 'kept_cost' => 0, 'paid' => 0);
+            $r = intval($money['r']);
+            $compare = $r === $out['paid'] ? 'same' : ($r > $out['paid'] ? 'more' : 'less');
+            $out['outcomes']['refund'] = array(
+                'open' => $money['code'] === '',
+                'code' => (string) $money['code'],
+                'r' => $money['code'] === '' ? $r : 0,
+                // Stage 1: no Keep a credit, so a $0.00 refund keeps its button (Cancel with no refund).
+                'button' => $money['code'] === '',
+                'count_now' => intval($now['kept_count']),
+                'count_after' => intval($w['kept_count']),
+                'pct' => intval($now['pct']),
+                'pct_after' => intval($w['pct']),
+                'kept_cost' => intval($w['kept_cost']),
+                'order_paid' => intval($w['paid']),
+                'compare' => $compare,
+                'last_line' => intval($w['kept_count']) === 0,
+            );
+        }
+        return $out;
+    }
+
+    /**
+     * Layout 5.3: whether the line's product has another dated session
+     * (not the line's own, not in the Bin, not cancelled) from today on, so
+     * an empty target list reads "no other Sunday can take it" rather than
+     * "the last Sunday of the season".
+     */
+    private static function other_session_ahead(array $f) {
+        $today = current_time('Y-m-d');
+        foreach ($f['kids'] as $vid => $row) {
+            if (intval($vid) === intval($f['variation_id']) || (string) $row['date'] === '' || $row['date'] < $today
+                || $row['status'] === 'trash' || $row['state'] === 'cancelled') {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /**
      * A refusal code in the member's words (the post's notice, the Change
      * and Cancel views). $action 'cancel' words the fallback as Ask the
      * committee to cancel this one, and the money rules' codes (3.6) with
      * their reason first.
      */
-    public static function problem_words($code, array $setup = array(), $count = 0, $action = 'swap') {
+    public static function problem_words($code, array $setup = array(), $count = 0, $action = 'swap', $f = null) {
+        if ((string) $code === 'club_cancelled') {
+            // 2.3.0 (layout 4.3, 5.4): the line's own Your bookings row words.
+            return self::club_row_words($f);
+        }
         if ($action === 'cancel') {
             $money = self::money_words((string) $code);
             if ($money !== '') {
@@ -695,8 +1015,6 @@ class TeamOversight_Program_Changes {
                 return self::STALE_WORDS;
             case 'other_program':
                 return 'That booking isn\'t for this program.';
-            case 'club_cancelled':
-                return self::CLUB_CANCELLED_WORDS;
             case 'deadline':
                 return 'Changes to that session have closed.';
             case 'limit':
@@ -733,7 +1051,7 @@ class TeamOversight_Program_Changes {
      * one), deadline_words).
      */
     public static function swap_view($key, $item_id, $user_id) {
-        $out = array('problem' => '', 'item_id' => intval($item_id), 'from' => 0, 'row' => null, 'targets' => array(), 'left' => 0, 'deadline_words' => '');
+        $out = array('problem' => '', 'item_id' => intval($item_id), 'from' => 0, 'row' => null, 'targets' => array(), 'left' => 0, 'deadline_words' => '', 'paid' => 0, 'moves' => 0);
         $key = (string) $key;
         $user_id = intval($user_id);
         if (!self::table_exists() || !self::open_to($key, 'swap', $user_id) || !TeamOversight_Program_Booking::bookable($key) || !TeamOversight_Program_Sessions::selling($key)) {
@@ -744,7 +1062,7 @@ class TeamOversight_Program_Changes {
         $f = self::line_facts($item_id);
         $code = self::source_problem($key, $f, $setup, $user_id, 'swap');
         if ($code !== '') {
-            $out['problem'] = self::problem_words($code, $setup, is_array($f) ? count($f['swaps']) : 0);
+            $out['problem'] = self::problem_words($code, $setup, is_array($f) ? count($f['swaps']) : 0, 'swap', $f);
             return $out;
         }
         $row = $f['row'];
@@ -755,15 +1073,19 @@ class TeamOversight_Program_Changes {
         $out['targets'] = self::swap_targets($key, $f, $setup, $user_id);
         $out['left'] = max(0, $limit - count($f['swaps']) - 1);
         $out['deadline_words'] = TeamOversight_Program_Sessions::change_words($setup);
+        // 2.3.0 (layout 5.5): what the line paid incl. GST, and its moves so far.
+        $out['paid'] = self::cents((float) $f['item']->get_total() + (float) $f['item']->get_total_tax());
+        $out['moves'] = count($f['swaps']);
         return $out;
     }
 
     /**
      * Spec 4.1: the My calendar page's lines, one per program where the
-     * account has a paid session from today on and at least one action is
-     * open to it: array(program, name, what, url, text), text such as
-     * "Mixed Development: change a session on its Book page.", naming only
-     * the open actions. None for a program whose Book page isn't published.
+     * account has a paid session from today on and at least one outcome is
+     * open to it (open_outcomes()): array(program, name, what ('cant'), url,
+     * text), text since 2.3.0 (layout 6.2) "Mixed Development: can't make a
+     * session? Press Can't make it on its Book page." None for a program
+     * whose Book page isn't published.
      */
     public static function calendar_lines($user_id) {
         $uid = intval($user_id);
@@ -776,12 +1098,9 @@ class TeamOversight_Program_Changes {
         $programs = TeamOversight_Programs::get_programs();
         foreach (is_array($programs) ? $programs : array() as $key => $program) {
             $key = (string) $key;
-            $swap = self::open_to($key, 'swap', $uid);
-            $cancel = self::open_to($key, 'cancel', $uid);
-            if (!$swap && !$cancel) {
-                continue;
-            }
-            if (!TeamOversight_Program_Booking::bookable($key) || !TeamOversight_Program_Sessions::selling($key)) {
+            // 2.3.0 (layout 3.4, 6.2): while an outcome is open (swap_limit 0: Move isn't).
+            $open = self::open_outcomes($key, $uid);
+            if (!$open['move'] && !$open['refund']) {
                 continue;
             }
             $url = (string) TeamOversight_Program_Calendar::book_url($key);
@@ -799,10 +1118,9 @@ class TeamOversight_Program_Changes {
             if (!$has) {
                 continue;
             }
-            $what = $swap && $cancel ? 'change or cancel' : ($swap ? 'change' : 'cancel');
             $name = self::program_name($key);
-            $out[] = array('program' => $key, 'name' => $name, 'what' => $what, 'url' => $url,
-                'text' => $name . ': ' . $what . ' a session on its Book page.');
+            $out[] = array('program' => $key, 'name' => $name, 'what' => 'cant', 'url' => $url,
+                'text' => $name . ': ' . self::CALENDAR_LINE_WORDS . ' Book page.');
         }
         return $out;
     }
@@ -862,7 +1180,7 @@ class TeamOversight_Program_Changes {
         }
         $code = self::source_problem($key, $f, $setup, $user_id, 'swap');
         if ($code !== '') {
-            return self::answer(false, '', $code, self::problem_words($code, $setup, count($f['swaps'])));
+            return self::answer(false, '', $code, self::problem_words($code, $setup, count($f['swaps']), 'swap', $f));
         }
         $code = self::target_problem($key, $f, $to, $setup, self::target_context($key, $user_id));
         if ($code !== '') {
@@ -948,7 +1266,7 @@ class TeamOversight_Program_Changes {
             if (is_array($row)) {
                 self::log_row(self::LOG_TYPE, $row, 'change refused: ' . $code);
             }
-            return self::answer(false, 'refused', $code, self::problem_words($code, $setup, is_array($f) ? count($f['swaps']) : 0), $change_id);
+            return self::answer(false, 'refused', $code, self::problem_words($code, $setup, is_array($f) ? count($f['swaps']) : 0, 'swap', $f), $change_id);
         };
 
         // E. Everything again, fresh.
@@ -1248,7 +1566,7 @@ class TeamOversight_Program_Changes {
             'code' => (string) $code,
             'message' => (string) $message,
             'change_id' => intval($change_id),
-            'back' => (in_array((string) $code, self::VIEW_CODES, true) || in_array((string) $code, self::CANCEL_VIEW_CODES, true)) ? 'view' : 'list',
+            'back' => in_array((string) $code, self::VIEW_CODES, true) ? 'view' : (in_array((string) $code, self::CANCEL_VIEW_CODES, true) ? 'cant' : 'list'),
         );
     }
 
@@ -1695,7 +2013,7 @@ class TeamOversight_Program_Changes {
             $code = $money['code'];
         }
         if ($code !== '') {
-            $out['problem'] = self::problem_words($code, $setup, is_array($f) ? count($f['swaps']) : 0, 'cancel');
+            $out['problem'] = self::problem_words($code, $setup, is_array($f) ? count($f['swaps']) : 0, 'cancel', $f);
             return $out;
         }
         $row = $f['row'];
@@ -1750,7 +2068,8 @@ class TeamOversight_Program_Changes {
     private static function cancel_done_words($date, $cents) {
         $head = 'Cancelled: ' . self::date_words($date) . '.';
         if (intval($cents) <= 0) {
-            return $head . ' There\'s no refund, as the Book page showed.';
+            // 2.3.0 (layout 10): no longer "There's no refund, as the Book page showed."
+            return 'Cancelled: ' . self::date_words($date) . ', with no refund.';
         }
         return $head . ' ' . self::money(intval($cents)) . ' is going back to the card you paid with. It can take a few days to show.';
     }
@@ -1759,7 +2078,7 @@ class TeamOversight_Program_Changes {
     private static function cancel_unrecorded_words($date, $cents) {
         $head = 'Cancelled: ' . self::date_words($date) . '.';
         if (intval($cents) <= 0) {
-            return $head . ' There\'s no refund, as the Book page showed. The site couldn\'t finish recording it, so the committee has been told.';
+            return 'Cancelled: ' . self::date_words($date) . ', with no refund. The site couldn\'t finish recording it, so the committee has been told.';
         }
         return $head . ' ' . self::money(intval($cents)) . ' is going back to the card you paid with. The site couldn\'t finish recording it, so the committee has been told and will finish it.';
     }
@@ -1814,7 +2133,7 @@ class TeamOversight_Program_Changes {
         }
         $code = self::cancel_problem($key, $f, $setup, $user_id);
         if ($code !== '') {
-            return self::answer(false, '', $code, self::problem_words($code, $setup, count($f['swaps']), 'cancel'));
+            return self::answer(false, '', $code, self::problem_words($code, $setup, count($f['swaps']), 'cancel', $f));
         }
         self::fault('checked', 0);
 
@@ -1885,12 +2204,12 @@ class TeamOversight_Program_Changes {
             $code = $money['code'];
         }
         if ($code !== '') {
-            return $refuse($code, self::problem_words($code, $setup, count($f['swaps']), 'cancel'));
+            return $refuse($code, self::problem_words($code, $setup, count($f['swaps']), 'cancel', $f));
         }
         // E. The amount against what the view showed.
         $r = intval($money['r']);
         if ($r !== intval($shown)) {
-            return $refuse('amount_changed', 'The refund for this session changed since you opened the page. It\'s now ' . self::money($r) . '. Check it and confirm again.');
+            return $refuse('amount_changed', 'The refund for this booking changed since the page was drawn: it\'s now ' . self::money($r) . '. Check it and choose again.');
         }
         // F. Refunding, with the amount and the snap; then the request runs to the end.
         $order_id = intval($f['order_id']);

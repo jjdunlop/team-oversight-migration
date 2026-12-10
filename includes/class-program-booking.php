@@ -77,6 +77,10 @@ class TeamOversight_Program_Booking {
     const SWAP_ARG = 'swap';
     /** 2.2.0 stage 3: the GET argument that draws the Cancel view (?cancel=ITEM). */
     const CANCEL_ARG = 'cancel';
+    /** 2.3.0 (layout 5): the GET argument of the Can't make it screen (an order item id only). */
+    const CANT_ARG = 'cant';
+    /** 2.3.0 (layout 4.1): Your bookings rows shown before Show all. */
+    const YOURS_SHOWN = 6;
 
     /** Cart item data (design 3.1). */
     const CART_KEY = 'murvc_booking';
@@ -142,6 +146,8 @@ class TeamOversight_Program_Booking {
         add_action('template_redirect', array(__CLASS__, 'maybe_no_cache'), 9);
         add_action('template_redirect', array(__CLASS__, 'handle_post'), 10);
         add_action('template_redirect', array(__CLASS__, 'product_redirect'), 11);
+        // 2.3.0: a 2.2.0 Cancel link (?cancel=ITEM) goes to the Can't make it screen.
+        add_action('template_redirect', array(__CLASS__, 'cancel_link_redirect'), 12);
         // Every way in goes through the Book page (4.5).
         add_filter('woocommerce_add_to_cart_validation', array(__CLASS__, 'validate_add'), 10, 6);
         add_action('woocommerce_check_cart_items', array(__CLASS__, 'check_cart_items'), 0);
@@ -946,6 +952,32 @@ class TeamOversight_Program_Booking {
         }
     }
 
+    /**
+     * 2.3.0 (layout 5.6): template_redirect 12. A GET of a Book page with
+     * ?cancel=ITEM (2.2.0's Cancel link, in a member's history or an old
+     * tab) goes to ?cant=ITEM, the Can't make it screen, with a 302.
+     */
+    public static function cancel_link_redirect() {
+        if (is_admin() || !is_singular() || (isset($_SERVER['REQUEST_METHOD']) && strtoupper((string) $_SERVER['REQUEST_METHOD']) !== 'GET')) {
+            return;
+        }
+        $post = get_queried_object();
+        if (!($post instanceof WP_Post) || !has_shortcode((string) $post->post_content, self::SHORTCODE)) {
+            return;
+        }
+        $url = self::cancel_redirect_url(self::page_url(), $_GET);
+        if ($url !== '') {
+            wp_safe_redirect($url, 302);
+            exit;
+        }
+    }
+
+    /** 2.3.0: where ?cancel=ITEM goes ('' when the GET has no cancel item). Pure; the tests call it. */
+    public static function cancel_redirect_url($page_url, array $get) {
+        $item = isset($get[self::CANCEL_ARG]) && is_scalar($get[self::CANCEL_ARG]) ? absint(wp_unslash((string) $get[self::CANCEL_ARG])) : 0;
+        return $item > 0 ? add_query_arg(self::CANT_ARG, $item, (string) $page_url) . '#murvc-book-step' : '';
+    }
+
     /** The page being drawn (no query string of ours), else the site's home. */
     public static function page_url() {
         $id = function_exists('get_queried_object_id') ? intval(get_queried_object_id()) : 0;
@@ -1028,48 +1060,167 @@ class TeamOversight_Program_Booking {
         $unit = self::unit_words($key);
         $tiers = $setup['tiers'];
         $selling = $current > 0 && TeamOversight_Program_Sessions::selling($key);
+        $user_id = is_user_logged_in() ? get_current_user_id() : 0;
+        // 2.3.0 (stage 1 of the credits plan, book-page-layout.md): the new layout shows only while
+        // Move or Refund now is open (to this account; signed out, to every member). Otherwise the
+        // page is 2.2.0's, unchanged. While bookings are paused only the switches are asked.
+        $open = self::outcomes($key, $user_id, $user_id > 0 ? $selling : true);
+        $v2 = $open['move'] || $open['refund'];
 
         // 1.99.4 (club report 2 Dec 2026): no heading of its own. The Book page's title is the heading,
         // so the shortcode's "Book NAME Sundays" read as a second title; the price line names the day.
-        $out = self::styles() . '<div class="murvc-book" data-program="' . esc_attr($key) . '">';
+        $out = self::styles() . '<div class="murvc-book' . ($v2 ? ' murvc-book-v2' : '') . '" data-program="' . esc_attr($key) . '">';
         if ($selling && !is_user_logged_in()) {
             // 1.99.7 (club request, 4 Dec 2026): the way in comes first and stands out, not under the list.
             $out .= self::signin_box();
         }
+        $head = '';
         $price = self::common_cents($rows, $setup);
         if ($price > 0) {
-            $out .= '<p class="murvc-book-price">' . esc_html(self::short_money($price) . ' a ' . $unit[0] . (empty($tiers) ? '.' : ', less when you book more.')) . '</p>';
+            $head .= '<p class="murvc-book-price">' . esc_html(self::short_money($price) . ' a ' . $unit[0] . (empty($tiers) ? '.' : ', less when you book more.')) . '</p>';
         }
-        $out .= '<p class="murvc-book-cutoff">' . esc_html(TeamOversight_Program_Sessions::cutoff_words($setup)) . '</p>';
+        $head .= '<p class="murvc-book-cutoff">' . esc_html(TeamOversight_Program_Sessions::cutoff_words($setup)) . '</p>';
+        if ($v2 && $selling) {
+            // 2.3.0 (layout 3.4): under the cut-off line, naming only the outcomes open.
+            $head .= '<p class="murvc-book-changes">' . esc_html(self::changes_line($setup, $unit, $open)) . '</p>';
+        }
         $ladder = self::ladder($tiers, $price, $unit);
         if (!empty($ladder)) {
             // 1.99.2 (club request 27 Nov 2026): always shown, never a dropdown, so the cheaper prices are seen.
-            $out .= '<div class="murvc-book-ladder"><p class="murvc-book-ladder-title">Prices when you book more</p><ul>';
+            $head .= '<div class="murvc-book-ladder"><p class="murvc-book-ladder-title">Prices when you book more</p><ul>';
             foreach ($ladder as $line) {
-                $out .= '<li>' . esc_html($line) . '</li>';
+                $head .= '<li>' . esc_html($line) . '</li>';
             }
-            $out .= '</ul></div>';
+            $head .= '</ul></div>';
         }
         // 2.1.0 (spec 2.7.7): where the sessions are: one line when every listed session shares a
         // venue, else each session's venue name beside it (nothing for a session with none).
         list($venue_line, $venue_names) = self::venue_view($key, $rows);
-        $out .= $venue_line;
+        $head .= $venue_line;
 
         if (!$selling) {
             $year = self::season_year($key);
-            $out .= '<p class="murvc-book-closed"><strong>' . esc_html('Bookings' . ($year > 0 ? ' for ' . $year : '') . ' aren\'t open yet.') . '</strong></p>';
+            $out .= $head . '<p class="murvc-book-closed"><strong>' . esc_html('Bookings' . ($year > 0 ? ' for ' . $year : '') . ' aren\'t open yet.') . '</strong></p>';
+            if ($v2 && $user_id > 0 && $current > 0) {
+                // 2.3.0 (layout 3.6): what the member holds, read-only, under the paused line.
+                $out .= self::paused_bookings($key, $setup, $unit, $user_id, $current);
+            }
             if ($current > 0 && !empty($rows)) {
-                $out .= self::render_public_list($rows, $groups, $unit, $venue_names);
+                $out .= self::render_public_list($rows, $groups, $unit, $venue_names, $v2);
             }
             return $out . '</div>';
         }
         if (!is_user_logged_in()) {
-            $out .= self::render_public_list($rows, $groups, $unit, $venue_names);
+            $out .= $head . self::render_public_list($rows, $groups, $unit, $venue_names, $v2);
             // A second way in for someone who read down the list (the box at the top is the main one).
             $out .= '<p class="murvc-book-login"><a class="button" href="' . esc_url(self::login_url(self::page_url())) . '">Log in to book</a></p>';
             return $out . '</div>';
         }
-        return $out . self::render_member($key, $setup, $rows, $groups, $unit, $venue_names) . '</div>';
+        if ($v2) {
+            // 2.3.0 (layout 3.2): the price, cut-off, changes line, ladder and venue go under Book Sundays.
+            return $out . self::render_member($key, $setup, $rows, $groups, $unit, $venue_names, $head) . '</div>';
+        }
+        return $out . $head . self::render_member($key, $setup, $rows, $groups, $unit, $venue_names) . '</div>';
+    }
+
+    /**
+     * 2.3.0: TeamOversight_Program_Changes::open_outcomes() when the class
+     * is there, else nothing open (so the page is 2.2.0's).
+     */
+    private static function outcomes($key, $user_id, $selling = true) {
+        if (!class_exists('TeamOversight_Program_Changes') || !method_exists('TeamOversight_Program_Changes', 'open_outcomes')) {
+            return array('move' => false, 'refund' => false, 'credit' => false);
+        }
+        return TeamOversight_Program_Changes::open_outcomes((string) $key, intval($user_id), (bool) $selling);
+    }
+
+    /**
+     * 2.3.0 (layout 3.4): "Can't make a Sunday you've booked? Up to 24 hours
+     * before it starts, you can move it to another Sunday or get a refund on
+     * this page.", naming only the outcomes open; "Up to the time it starts"
+     * with 0 hours.
+     */
+    public static function changes_line(array $setup, array $unit, array $open) {
+        $hours = TeamOversight_Program_Changes::change_hours($setup);
+        $parts = array();
+        if (!empty($open['move'])) {
+            $parts[] = 'move it to another ' . $unit[0];
+        }
+        if (!empty($open['refund'])) {
+            $parts[] = 'get a refund';
+        }
+        if (empty($parts)) {
+            return '';
+        }
+        return 'Can\'t make a ' . $unit[0] . ' you\'ve booked? '
+            . ($hours > 0 ? 'Up to ' . $hours . ' hour' . ($hours === 1 ? '' : 's') . ' before it starts' : 'Up to the time it starts')
+            . ', you can ' . implode(' or ', $parts) . ' on this page.';
+    }
+
+    /**
+     * 2.3.0 (layout 3.5): the times as a row of real buttons in a GET form
+     * (fieldset legend Time, name="time"), the chosen one aria-pressed and
+     * marked (showing) in words. $query: the view's other GET arguments,
+     * carried as hidden fields.
+     */
+    private static function time_buttons(array $groups, $time, array $query) {
+        $url = self::page_url();
+        $out = '<form method="get" action="' . esc_url($url) . '" class="murvc-book-timeform">' . self::url_hidden_fields($url);
+        foreach ($query as $arg => $value) {
+            if ($arg !== 'time' && is_scalar($value) && (string) $value !== '') {
+                $out .= '<input type="hidden" name="' . esc_attr((string) $arg) . '" value="' . esc_attr((string) $value) . '">';
+            }
+        }
+        $out .= '<fieldset class="murvc-book-timeset"><legend>Time</legend>';
+        foreach ($groups as $group => $label) {
+            $on = (string) $group === (string) $time;
+            $out .= '<button type="submit" name="time" value="' . esc_attr((string) $group) . '" class="murvc-book-btn murvc-book-btn-time' . ($on ? ' is-on' : '') . '"'
+                . ' aria-pressed="' . ($on ? 'true' : 'false') . '">' . esc_html($label) . ($on ? ' <span class="murvc-book-showing">(showing)</span>' : '') . '</button> ';
+        }
+        return $out . '</fieldset></form>';
+    }
+
+    /**
+     * 2.3.0 (layout 3.6): bookings paused. The account's coming sessions as
+     * Your bookings with no buttons and no states, after the paused line.
+     */
+    private static function paused_bookings($key, array $setup, array $unit, $user_id, $current) {
+        $coming = self::coming_lines($key, $user_id, $current);
+        if (empty($coming)) {
+            return '';
+        }
+        return '<p class="murvc-book-paused">' . esc_html(TeamOversight_Program_Changes::PAUSED_WORDS) . '</p>'
+            . self::your_bookings_section($key, $setup, $coming, $unit, $user_id, true);
+    }
+
+    /** 2.3.0: the account's paid lines of the current product dated from today on. */
+    private static function coming_lines($key, $user_id, $current) {
+        $today = current_time('Y-m-d');
+        $coming = array();
+        foreach (self::account_lines($key, $user_id) as $line) {
+            if ($line['product_id'] === intval($current) && $line['state'] === 'paid' && (string) $line['date'] !== '' && $line['date'] >= $today) {
+                $coming[] = $line;
+            }
+        }
+        return $coming;
+    }
+
+    /**
+     * 2.3.0 (layout 9, 5.3, 15.4): " Contact the committee" as a link to the
+     * club's contact page (the setting on Club Programs > Settings), '' while
+     * it isn't set.
+     */
+    private static function contact_link() {
+        $url = (class_exists('TeamOversight_Program_Setup') && method_exists('TeamOversight_Program_Setup', 'contact_url'))
+            ? TeamOversight_Program_Setup::contact_url() : '';
+        return $url !== '' ? ' <a class="murvc-book-contact" href="' . esc_url($url) . '">Contact the committee</a>' : '';
+    }
+
+    /** 2.3.0 (layout 5.3): a sentence, then Contact the committee when it asks the committee. */
+    private static function words_html($words) {
+        $words = (string) $words;
+        $asks = stripos($words, 'ask the committee') !== false || stripos($words, 'ask them') !== false;
+        return esc_html($words) . ($asks ? self::contact_link() : '');
     }
 
     /**
@@ -1205,7 +1356,7 @@ class TeamOversight_Program_Booking {
             }
             if ($swap_open || $cancel_open) {
                 $act = isset($facts[$item_id])
-                    ? TeamOversight_Program_Changes::line_actions($key, $facts[$item_id], $setup, $user_id, $swap_open, $cancel_open)
+                    ? TeamOversight_Program_Changes::line_actions_classic($key, $facts[$item_id], $setup, $user_id, $swap_open, $cancel_open)
                     : array('swap' => false, 'cancel' => false,
                         'reason' => $swap_open ? TeamOversight_Program_Changes::ASK_CHANGE_WORDS : TeamOversight_Program_Changes::ASK_CANCEL_WORDS);
                 $links = array();
@@ -1227,40 +1378,148 @@ class TeamOversight_Program_Booking {
     }
 
     /**
-     * 2.2.0 (spec 4.2): the Change view for one order line (?swap=ITEM), at
-     * the top of the member part: the session booked, the sessions it can
-     * move to (radios carrying the variation id only, "3 left" at
-     * SHOW_LEFT_AT or fewer, the venue when it isn't the booked session's),
-     * Move my booking and a Keep link, then the changes left and when
-     * changes close. A line not on this account reads as a missing one.
+     * 2.3.0 (layout 4.1 to 4.3): Your bookings as a section under an h2,
+     * never a details element. The count and span ("8 Sundays booked, Sun 7
+     * Feb to Sun 11 Apr 2027."), then one row per paid line from today on in
+     * date order: the date in bold with the time under it, the venue when the
+     * account's sessions use more than one, "(2 places)", the row's state in
+     * words (line_actions()' state) and, while any of its flags is true (or
+     * explain), a Can't make it button: a real button in a small GET form
+     * (cant=ITEM), its name carrying the date. The first six rows, then the
+     * rest in a details element "Show all N Sundays". $paused (layout 3.6):
+     * no buttons and no states. The calendar line under the list.
      */
-    private static function render_change_view($key, $item_id, $user_id) {
+    private static function your_bookings_section($key, array $setup, array $lines, array $unit, $user_id, $paused = false) {
+        $kids = array();
+        foreach ($lines as $line) {
+            $pid = intval($line['product_id']);
+            if (!isset($kids[$pid])) {
+                $kids[$pid] = TeamOversight_Program_Sessions::children($pid);
+            }
+        }
+        $rows = array();
+        $codes = array();
+        foreach ($lines as $line) {
+            $pid = intval($line['product_id']);
+            $vid = intval($line['variation_id']);
+            $kid = isset($kids[$pid][$vid]) ? $kids[$pid][$vid] : null;
+            $slot = is_array($kid) ? (string) $kid['slot'] : '';
+            $end = is_array($kid) ? TeamOversight_Program_Sessions::session_end($kid) : '';
+            $venue = is_array($kid) ? TeamOversight_Program_Sessions::session_venue($kid, $key) : '';
+            $codes[$venue] = true;
+            $rows[] = array('line' => $line, 'slot' => $slot, 'end' => $end, 'venue' => $venue);
+        }
+        usort($rows, function ($a, $b) {
+            $c = strcmp((string) $a['line']['date'], (string) $b['line']['date']);
+            return $c !== 0 ? $c : strcmp($a['slot'], $b['slot']);
+        });
+        $show_venue = count($codes) > 1 && class_exists('TeamOversight_Venues');
+        $open = $paused ? array('move' => false, 'refund' => false) : self::outcomes($key, $user_id);
+        $facts = ($open['move'] || $open['refund']) ? TeamOversight_Program_Changes::read_lines(wp_list_pluck($lines, 'item_id')) : array();
+        $n = count($rows);
+        $first = (string) $rows[0]['line']['date'];
+        $last = (string) $rows[$n - 1]['line']['date'];
+        $last_full = TeamOversight_Program_Sessions::date_label($last);
+        $span = $first === $last ? $last_full
+            : (substr($first, 0, 4) === substr($last, 0, 4) ? self::day_short($first) : TeamOversight_Program_Sessions::date_label($first)) . ' to ' . $last_full;
+        $url = self::page_url();
+        $out = '<section class="murvc-book-yours" id="murvc-book-yours" aria-labelledby="murvc-book-yours-h">'
+            . '<h2 id="murvc-book-yours-h">Your bookings</h2>'
+            . '<p class="murvc-book-yours-sum">' . esc_html($n . ' ' . ($n === 1 ? $unit[0] : $unit[1]) . ' booked, ' . $span . '.') . '</p>';
+        $items = array();
+        foreach ($rows as $row) {
+            $line = $row['line'];
+            $item_id = intval($line['item_id']);
+            $date = TeamOversight_Program_Sessions::date_label((string) $line['date']);
+            $time = self::group_label($row['slot'], $row['end']);
+            $li = '<li class="murvc-book-mine-row" data-item="' . $item_id . '"><div class="murvc-book-mine-info">'
+                . '<strong class="murvc-book-mine-date">' . esc_html($date) . '</strong>'
+                . ($time !== '' ? '<span class="murvc-book-mine-time">' . esc_html($time) . '</span>' : '');
+            if ($show_venue && $row['venue'] !== '') {
+                $venue_name = TeamOversight_Venues::name($row['venue']);
+                if ($venue_name !== '') {
+                    $li .= '<span class="murvc-book-venue-name">' . esc_html($venue_name) . '</span>';
+                }
+            }
+            if (intval($line['qty']) > 1) {
+                $li .= '<span class="murvc-book-state">' . esc_html('(' . intval($line['qty']) . ' places)') . '</span>';
+            }
+            $button = false;
+            if ($open['move'] || $open['refund']) {
+                $act = isset($facts[$item_id])
+                    ? TeamOversight_Program_Changes::line_actions($key, $facts[$item_id], $setup, $user_id, $open['move'], $open['refund'], false)
+                    : array('swap' => false, 'cancel' => false, 'credit' => false, 'late' => false, 'state' => '', 'explain' => true, 'deadline_ts' => 0);
+                $state = TeamOversight_Program_Changes::row_state_words($act['state'], $act['deadline_ts'], isset($facts[$item_id]) ? $facts[$item_id] : null);
+                if ($state !== '') {
+                    $li .= '<span class="murvc-book-mine-state' . (strpos($act['state'], 'club_') === 0 ? ' is-club' : '') . '">' . esc_html($state) . '</span>';
+                }
+                $button = $act['swap'] || $act['cancel'] || $act['credit'] || $act['late'] || $act['explain'];
+            }
+            $li .= '</div>';
+            if ($button) {
+                $li .= '<form method="get" action="' . esc_url($url . '#murvc-book-step') . '" class="murvc-book-cant-form">' . self::url_hidden_fields($url)
+                    . '<button type="submit" name="' . self::CANT_ARG . '" value="' . $item_id . '" class="murvc-book-btn murvc-book-btn-secondary murvc-book-cant-btn">'
+                    . 'Can\'t make it<span class="murvc-book-sr">' . esc_html(' on ' . $date) . '</span></button></form>';
+            }
+            $items[] = $li . '</li>';
+        }
+        $out .= '<ul class="murvc-book-mine">' . implode('', array_slice($items, 0, self::YOURS_SHOWN)) . '</ul>';
+        if ($n > self::YOURS_SHOWN) {
+            $out .= '<details class="murvc-book-more"><summary>' . esc_html('Show all ' . $n . ' ' . $unit[1]) . '</summary>'
+                . '<ul class="murvc-book-mine">' . implode('', array_slice($items, self::YOURS_SHOWN)) . '</ul></details>';
+        }
+        // 2.1.0: while the club calendar is on and its page is set, one line under the bookings.
+        if (class_exists('TeamOversight_Calendar') && method_exists('TeamOversight_Calendar', 'on') && method_exists('TeamOversight_Calendar', 'page_url')
+            && TeamOversight_Calendar::on()) {
+            $calendar_url = (string) TeamOversight_Calendar::page_url();
+            if ($calendar_url !== '') {
+                $out .= '<p class="murvc-book-calendar">Put your sessions in your phone\'s calendar: <a href="' . esc_url($calendar_url) . '">My calendar</a></p>';
+            }
+        }
+        return $out . '</section>';
+    }
+
+    /**
+     * 2.3.0 (layout 5.5): the Move step (?swap=ITEM), drawn instead of the
+     * page: the session booked, what it keeps, the sessions it can move to
+     * grouped by month (a fieldset each, radios carrying the variation id
+     * only, the places flag at SHOW_LEFT_AT or fewer, the venue when it
+     * isn't the booked session's), Move my booking, the moves left after
+     * this one, and Back to the Can't make it screen. '' when the line can't
+     * move (the caller draws the Can't make it screen, which says why).
+     */
+    private static function render_move_step($key, $item_id, $user_id, array $unit) {
         if (!class_exists('TeamOversight_Program_Changes')) {
             return '';
         }
         $view = TeamOversight_Program_Changes::swap_view($key, $item_id, $user_id);
-        $back = self::page_url();
-        $out = '<div class="murvc-book-box murvc-book-change" id="murvc-book-change"><h2>Change a session</h2>';
-        if ($view['problem'] !== '') {
-            return $out . '<p>' . esc_html($view['problem']) . '</p><p><a href="' . esc_url($back) . '">Back to your bookings</a></p></div>';
+        if ($view['problem'] !== '' || empty($view['targets'])) {
+            return '';
         }
+        $url = self::page_url();
         $row = $view['row'];
         $from_day = self::day_short((string) $row['date']);
-        $keep = '<a class="murvc-book-keep" href="' . esc_url($back . '#murvc-book-yours') . '">' . esc_html('Keep ' . $from_day) . '</a>';
-        $out .= '<p>' . esc_html('You\'re booked on ' . TeamOversight_Program_Changes::session_words($row) . '.') . '</p>';
-        if (empty($view['targets'])) {
-            return $out . '<p>' . esc_html(TeamOversight_Program_Changes::NO_TARGET_WORDS) . '</p><p>' . $keep . '</p></div>';
-        }
         $from_venue = TeamOversight_Program_Sessions::session_venue($row, $key);
-        $out .= '<p>' . esc_html('Pick the session you want instead. The price you paid carries over, and your place on ' . $from_day . ' goes back on sale.') . '</p>'
-            . '<form method="post" action="' . esc_url($back) . '">'
+        $out = '<div class="murvc-book-step murvc-book-move" id="murvc-book-change">'
+            . '<h2 id="murvc-book-step" tabindex="-1">' . esc_html('Move to another ' . $unit[0]) . '</h2>'
+            . '<p>' . esc_html('You\'re booked on ' . TeamOversight_Program_Changes::session_words($row) . '.') . '</p>'
+            . '<p>' . esc_html('Pick the ' . $unit[0] . ' you want instead. It keeps the ' . self::money_text(intval($view['paid'])) . ' you paid, and your place on ' . $from_day . ' goes back on sale.') . '</p>'
+            . '<form method="post" action="' . esc_url($url) . '">'
             . '<input type="hidden" name="' . esc_attr(self::ACTION_FIELD) . '" value="swap">'
             . '<input type="hidden" name="program" value="' . esc_attr($key) . '">'
             . '<input type="hidden" name="item" value="' . intval($view['item_id']) . '">'
             . '<input type="hidden" name="from" value="' . intval($view['from']) . '">'
-            . '<input type="hidden" name="' . esc_attr(self::NONCE_FIELD) . '" value="' . esc_attr(wp_create_nonce(self::CHANGE_NONCE_PREFIX . intval($view['item_id']))) . '">'
-            . '<fieldset><legend class="screen-reader-text">' . esc_html('Sessions you can move to') . '</legend><ul class="murvc-book-list">';
+            . '<input type="hidden" name="' . esc_attr(self::NONCE_FIELD) . '" value="' . esc_attr(wp_create_nonce(self::CHANGE_NONCE_PREFIX . intval($view['item_id']))) . '">';
+        $month = '';
         foreach ($view['targets'] as $target) {
+            $this_month = substr((string) $target['date'], 0, 7);
+            if ($this_month !== $month) {
+                if ($month !== '') {
+                    $out .= '</ul></fieldset>';
+                }
+                $month = $this_month;
+                $out .= '<fieldset class="murvc-book-month"><legend>' . esc_html(gmdate('F Y', gmmktime(0, 0, 0, intval(substr($month, 5, 2)), 1, intval(substr($month, 0, 4))))) . '</legend><ul class="murvc-book-list">';
+            }
             $vid = intval($target['id']);
             $free = intval($target['free']);
             $venue = TeamOversight_Program_Sessions::session_venue($target, $key);
@@ -1272,74 +1531,186 @@ class TeamOversight_Program_Booking {
         }
         $left = intval($view['left']);
         $out .= '</ul></fieldset>'
-            . '<p class="murvc-book-note">' . esc_html(TeamOversight_Program_Changes::NOT_LISTED_WORDS) . '</p>'
-            . '<p><button type="submit" class="button">Move my booking</button> ' . $keep . '</p></form>'
-            . '<p class="murvc-book-note">' . esc_html(($left > 0
-                ? 'After this change you can change this booking ' . ($left === 1 ? 'once more.' : $left . ' more times.')
-                : 'After this change the booking can\'t be changed again.') . ' ' . $view['deadline_words']) . '</p>';
+            . '<p class="murvc-book-note">' . esc_html('Full, closed and differently priced ' . $unit[1] . ' aren\'t listed. ' . ucfirst($unit[1]) . ' you already have aren\'t either.') . '</p>'
+            . '<p><button type="submit" class="murvc-book-btn">Move my booking</button></p></form>'
+            . '<p class="murvc-book-note">' . esc_html($left > 0
+                ? 'After this move, this booking can move ' . ($left === 1 ? 'once more.' : $left . ' more times.')
+                : 'After this move, it can\'t move again.') . '</p>'
+            . '<p class="murvc-book-back"><a href="' . esc_url(add_query_arg(self::CANT_ARG, intval($view['item_id']), $url) . '#murvc-book-step') . '">Back</a></p>';
         return $out . '</div>';
     }
 
     /**
-     * 2.2.0 stage 3 (spec 4.3): the Cancel view for one order line
-     * (?cancel=ITEM), at the top of the member part: the session and its
-     * order, the refund worked out fresh (posted back as `shown`), the
-     * discount paragraph only when the order's discount changes (or the
-     * last-session line), the Change offer (decision 2), then Cancel this
-     * session and Keep it. A line not on this account reads as a missing one.
+     * 2.3.0 (layout 5, 9): the Can't make it screen (?cant=ITEM), drawn
+     * instead of the page, from TeamOversight_Program_Changes::
+     * options_view(): the session, what the line paid and the order's
+     * discount, until when the member can choose, then a card per outcome
+     * open to the account (Move, Refund now) with its value line, words and
+     * button, or Not available and why; the late screen (section 9) past the
+     * deadline; one paragraph and the way back when nothing can be done here
+     * (5.4). Every Ask the committee sentence is followed by Contact the
+     * committee while that link is set.
      */
-    private static function render_cancel_view($key, $item_id, $user_id) {
-        if (!class_exists('TeamOversight_Program_Changes') || !method_exists('TeamOversight_Program_Changes', 'cancel_view')) {
-            return '';
+    private static function render_cant_view($key, $item_id, $user_id, array $unit) {
+        $url = self::page_url();
+        $back = '<p class="murvc-book-back"><a href="' . esc_url($url . '#murvc-book-yours') . '">Back to your bookings</a></p>';
+        $out = '<div class="murvc-book-step murvc-book-cant"><h2 id="murvc-book-step" tabindex="-1">Can\'t make it</h2>';
+        if (!class_exists('TeamOversight_Program_Changes') || !method_exists('TeamOversight_Program_Changes', 'options_view')) {
+            return $out . '<p>' . esc_html('Members can\'t change bookings for this program right now.') . '</p>' . $back . '</div>';
         }
-        $view = TeamOversight_Program_Changes::cancel_view($key, $item_id, $user_id);
-        $back = self::page_url();
-        $out = '<div class="murvc-book-box murvc-book-change murvc-book-cancel" id="murvc-book-cancel"><h2>Cancel a session</h2>';
+        $view = TeamOversight_Program_Changes::options_view($key, $item_id, $user_id);
+        $row = $view['row'];
+        $when = is_array($row) && $view['code'] !== 'not_yours' ? '<p class="murvc-book-cant-when"><strong>' . esc_html(TeamOversight_Program_Changes::session_words($row)) . '</strong></p>' : '';
         if ($view['problem'] !== '') {
-            return $out . '<p>' . esc_html($view['problem']) . '</p><p><a href="' . esc_url($back . '#murvc-book-yours') . '">Back to your bookings</a></p></div>';
+            return $out . $when . '<p>' . self::words_html($view['problem']) . '</p>' . $back . '</div>';
         }
-        $r = intval($view['r']);
-        $kept = intval($view['kept']);
-        $pct = intval($view['pct']);
-        $after = intval($view['pct_after']);
-        $sessions = function ($n) {
-            return $n . ' session' . ($n === 1 ? '' : 's');
-        };
-        $drop = 'drops from ' . $pct . '% to ' . $after . '%';
-        $out .= '<p>' . esc_html(TeamOversight_Program_Changes::session_words($view['row']) . ', order #' . intval($view['order_id'])) . '</p>';
-        if ($r > 0) {
-            $out .= '<p class="murvc-book-refund"><strong>' . esc_html('Refund: ' . self::money_text($r) . ' to the card you paid with.') . '</strong></p>';
-            if ($kept === 0) {
-                $out .= '<p>' . esc_html('This is the last session on this order.') . '</p>';
-            } elseif ($pct !== $after) {
-                $out .= '<p>' . esc_html('You keep ' . $sessions($kept) . ' on this order. With ' . $kept . ', its discount ' . $drop
-                    . ', so the refund is what you paid less the new price of the sessions you keep.') . '</p>';
+        $setup = TeamOversight_Program_Setup::get($key);
+        $open = self::outcomes($key, $user_id);
+        if (!empty($view['late'])) {
+            return $out . $when . '<p>' . esc_html(self::late_words($setup, $unit, intval($view['deadline_ts']), $open)) . '</p>'
+                . '<p>' . esc_html(TeamOversight_Program_Changes::LATE_ASK_WORDS) . self::contact_link() . '</p>' . $back . '</div>';
+        }
+        $paid = intval($view['paid']);
+        $out .= $when . '<p>' . esc_html('You paid ' . self::money_text($paid) . ' for it on order #' . intval($view['order_id']) . '.') . '</p>';
+        $count = intval($view['order_count']);
+        $words = $unit[$count === 1 ? 0 : 1];
+        $out .= '<p>' . esc_html(intval($view['order_pct']) > 0
+            ? 'The order has ' . $count . ' ' . $words . ', so its discount is ' . intval($view['order_pct']) . '%.'
+            : 'The order has ' . $count . ' ' . $words . ', so it has no discount.') . '</p>';
+        $deadline = intval($view['deadline_ts']);
+        if ($deadline > 0) {
+            $out .= '<p>' . esc_html('You can choose until ' . TeamOversight_Program_Sessions::date_label(wp_date('Y-m-d', $deadline)) . ', '
+                . TeamOversight_Program_Sessions::time_label(wp_date('H:i', $deadline)) . '.') . '</p>';
+        }
+        $from_day = self::day_short((string) $row['date']);
+        $cards = '';
+        if (isset($view['outcomes']['move'])) {
+            $m = $view['outcomes']['move'];
+            $cards .= '<div class="murvc-book-opt' . ($m['open'] ? '' : ' is-off') . '"><h3>' . esc_html('Move it to another ' . $unit[0]) . '</h3>';
+            if ($m['open']) {
+                $left = intval($m['left']);
+                $moves = intval($view['moves']);
+                $cards .= '<p class="murvc-book-opt-value">' . esc_html('Keeps your ' . self::money_text($paid) . ' ' . $unit[0]) . '</p>'
+                    . '<p>' . esc_html('Pick another ' . $unit[0] . ' with a place. You pay nothing more and get nothing back. Your place on ' . $from_day . ' goes back on sale.') . '</p>'
+                    . '<form method="get" action="' . esc_url($url . '#murvc-book-step') . '" class="murvc-book-opt-go">' . self::url_hidden_fields($url)
+                    . '<button type="submit" name="' . self::SWAP_ARG . '" value="' . intval($view['item_id']) . '" class="murvc-book-btn">' . esc_html('Pick a ' . $unit[0]) . '</button></form>'
+                    . '<p class="murvc-book-note">' . esc_html('This booking can move ' . ($moves > 0
+                        ? ($left === 1 ? 'once more.' : $left . ' more times.')
+                        : ($left === 1 ? 'once.' : $left . ' times.'))) . '</p>';
+            } else {
+                $cards .= '<p class="murvc-book-opt-value">Not available</p><p>' . self::words_html(self::move_off_words($m['code'], $unit, intval($view['moves']))) . '</p>';
             }
-        } elseif ($kept > 0 && $pct !== $after) {
-            $out .= '<p class="murvc-book-refund"><strong>' . esc_html('Refund: none.') . '</strong> ' . esc_html('With ' . $sessions($kept) . ' left, this order\'s discount '
-                . $drop . ', and the higher price of the sessions you keep uses up what this one paid.') . '</p>';
-        } else {
-            $out .= '<p class="murvc-book-refund"><strong>' . esc_html('Refund: none.') . '</strong></p>'
-                . ($kept === 0 ? '<p>' . esc_html('This is the last session on this order.') . '</p>' : '');
+            $cards .= '</div>';
         }
-        if (!empty($view['offer_change'])) {
-            $out .= '<p>' . esc_html('To keep the full ' . self::money_text(intval($view['paid'])) . ' it paid, ') . '<a href="'
-                . esc_url(add_query_arg(self::SWAP_ARG, intval($view['item_id']), $back) . '#murvc-book-change') . '">change it to another session</a>'
-                . esc_html(' instead.') . '</p>';
+        if (isset($view['outcomes']['refund'])) {
+            $f = $view['outcomes']['refund'];
+            $cards .= '<div class="murvc-book-opt' . ($f['open'] ? '' : ' is-off') . '"><h3>Get a refund now</h3>';
+            if ($f['open']) {
+                $r = intval($f['r']);
+                $cards .= '<p class="murvc-book-opt-value">' . esc_html($r > 0 ? self::money_text($r) . ' back to your card' : self::money_text(0)) . '</p>'
+                    . '<p>' . esc_html(self::refund_words($f, $unit, $paid, intval($view['line_pct']))) . '</p>';
+                if (!empty($f['button'])) {
+                    $cards .= '<form method="post" action="' . esc_url($url) . '" class="murvc-book-opt-go">'
+                        . '<input type="hidden" name="' . esc_attr(self::ACTION_FIELD) . '" value="cancel">'
+                        . '<input type="hidden" name="program" value="' . esc_attr($key) . '">'
+                        . '<input type="hidden" name="item" value="' . intval($view['item_id']) . '">'
+                        . '<input type="hidden" name="from" value="' . intval($view['from']) . '">'
+                        . '<input type="hidden" name="shown" value="' . $r . '">'
+                        . '<input type="hidden" name="' . esc_attr(self::NONCE_FIELD) . '" value="' . esc_attr(wp_create_nonce(self::CHANGE_NONCE_PREFIX . intval($view['item_id']))) . '">'
+                        . ($r > 0
+                            ? '<button type="submit" class="murvc-book-btn">' . esc_html('Refund ' . self::money_text($r) . ' to my card') . '</button></form>'
+                                . '<p class="murvc-book-note">' . esc_html('It can take a few days to reach your card. A refund can\'t be undone.') . '</p>'
+                            : '<button type="submit" class="murvc-book-btn murvc-book-btn-secondary">Cancel with no refund</button></form>'
+                                . '<p class="murvc-book-note">' . esc_html('Your place goes back on sale. This can\'t be undone.') . '</p>');
+                }
+            } else {
+                $cards .= '<p class="murvc-book-opt-value">Not available</p><p>' . self::words_html(TeamOversight_Program_Changes::problem_words($f['code'], array(), 0, 'cancel')) . '</p>';
+            }
+            $cards .= '</div>';
         }
-        $out .= '<p>' . esc_html('Your place goes back on sale. You can\'t undo this.') . '</p>'
-            . '<form method="post" action="' . esc_url($back) . '">'
-            . '<input type="hidden" name="' . esc_attr(self::ACTION_FIELD) . '" value="cancel">'
-            . '<input type="hidden" name="program" value="' . esc_attr($key) . '">'
-            . '<input type="hidden" name="item" value="' . intval($view['item_id']) . '">'
-            . '<input type="hidden" name="from" value="' . intval($view['from']) . '">'
-            . '<input type="hidden" name="shown" value="' . $r . '">'
-            . '<input type="hidden" name="' . esc_attr(self::NONCE_FIELD) . '" value="' . esc_attr(wp_create_nonce(self::CHANGE_NONCE_PREFIX . intval($view['item_id']))) . '">'
-            . '<p><button type="submit" class="button">Cancel this session</button> <a class="murvc-book-keep" href="' . esc_url($back . '#murvc-book-yours') . '">Keep it</a></p></form>';
-        if ($view['deadline_words'] !== '') {
-            $out .= '<p class="murvc-book-note">' . esc_html($view['deadline_words']) . '</p>';
+        return $out . '<div class="murvc-book-opts">' . $cards . '</div>' . $back . '</div>';
+    }
+
+    /** 2.3.0 (layout 5.3): why the Move card is Not available. */
+    private static function move_off_words($code, array $unit, $moves) {
+        switch ((string) $code) {
+            case 'no_target':
+                return 'No other ' . $unit[0] . ' can take this booking right now: the rest are full, closed, already yours or a different price.';
+            case 'last_session':
+                return 'This is the last ' . $unit[0] . ' of the season, so there\'s no other ' . $unit[0] . ' to move it to.';
+            case 'limit':
+                $n = max(1, intval($moves));
+                return 'This booking has already moved ' . ($n === 1 ? 'once' : $n . ' times') . ', so it can\'t move again.';
+            case 'refunded':
+                return TeamOversight_Program_Changes::REFUNDED_MOVE_WORDS;
         }
-        return $out . '</div>';
+        return TeamOversight_Program_Changes::NOT_HERE_WORDS;
+    }
+
+    /**
+     * 2.3.0 (layout 5.2): the Refund now card's sentence, the first that
+     * fits: the last session; $0.00 (the kept sessions cost more than the
+     * order still holds); the discount drops; the order loses its discount;
+     * then by compare: the same as the line paid, more (the order's lower
+     * discount now), less (an earlier refund). $f: options_view()'s refund
+     * outcome; $paid and $line_pct: the line's own.
+     */
+    public static function refund_words(array $f, array $unit, $paid, $line_pct) {
+        $now = intval($f['count_now']);
+        $after = intval($f['count_after']);
+        $pct = intval($f['pct']);
+        $pct_after = intval($f['pct_after']);
+        $kept = $after . ' it keeps';
+        $drops = 'Your order drops from ' . $now . ' ' . $unit[$now === 1 ? 0 : 1] . ' to ' . $after;
+        if (!empty($f['last_line'])) {
+            return 'This is the last session on the order.';
+        }
+        if (intval($f['r']) <= 0) {
+            $first = $pct_after < $pct
+                ? ($pct_after > 0 ? $drops . ', so its discount drops from ' . $pct . '% to ' . $pct_after . '%.' : $drops . ', so it loses its ' . $pct . '% discount.')
+                : $drops . '.';
+            $cost = self::money_text(intval($f['kept_cost']));
+            $holds = self::money_text(intval($f['order_paid']));
+            return $first . ' The ' . $kept . ' now cost ' . $cost
+                . (intval($f['kept_cost']) > intval($f['order_paid']) ? ', more than the ' . $holds . ' the order still holds' : ', all the order still holds')
+                . ', so there\'s nothing to give back.';
+        }
+        if ($pct_after < $pct && $pct_after > 0) {
+            return $drops . ', so its discount drops from ' . $pct . '% to ' . $pct_after . '%. You get back what the order still holds less the new price of the ' . $kept . '.';
+        }
+        if ($pct > 0 && $pct_after === 0) {
+            return $drops . ', so it loses its ' . $pct . '% discount. You get back what the order still holds less the full price of the ' . $kept . '.';
+        }
+        if ($f['compare'] === 'same') {
+            return 'That\'s what you paid for it.';
+        }
+        if ($f['compare'] === 'more') {
+            return ($pct_after > 0 ? 'The order is now at ' . $pct_after . '% off, so you get back a ' . $unit[0] . ' at that price.'
+                    : 'The order now has no discount, so you get back a ' . $unit[0] . ' at the full price.')
+                . ' You paid ' . self::money_text(intval($paid)) . ' for this one, when the order was at ' . intval($line_pct) . '% off.';
+        }
+        return 'That\'s less than the ' . self::money_text(intval($paid)) . ' you paid, because of an earlier refund on this order.';
+    }
+
+    /**
+     * 2.3.0 (layout 9): "Changes to this Sunday closed on Sat 6 Feb 2027 at
+     * 5:00pm, 24 hours before it starts, so it can't be moved or refunded
+     * here.", naming only the outcomes open.
+     */
+    public static function late_words(array $setup, array $unit, $deadline_ts, array $open) {
+        $hours = class_exists('TeamOversight_Program_Changes') ? TeamOversight_Program_Changes::change_hours($setup) : 0;
+        $ts = intval($deadline_ts);
+        $parts = array();
+        if (!empty($open['move'])) {
+            $parts[] = 'moved';
+        }
+        if (!empty($open['refund'])) {
+            $parts[] = 'refunded';
+        }
+        return 'Changes to this ' . $unit[0] . ' closed'
+            . ($ts > 0 ? ' on ' . TeamOversight_Program_Sessions::date_label(wp_date('Y-m-d', $ts)) . ' at ' . TeamOversight_Program_Sessions::time_label(wp_date('H:i', $ts)) : '')
+            . ($hours > 0 ? ', ' . $hours . ' hour' . ($hours === 1 ? '' : 's') . ' before it starts' : '')
+            . (empty($parts) ? '.' : ', so it can\'t be ' . implode(' or ', $parts) . ' here.');
     }
 
     /**
@@ -1402,10 +1773,13 @@ class TeamOversight_Program_Booking {
     }
 
     /** Logged out, or bookings not open: the time groups and the coming sessions of one, no names, no form (7.1.1). */
-    private static function render_public_list(array $rows, array $groups, array $unit, array $venue_names = array()) {
+    private static function render_public_list(array $rows, array $groups, array $unit, array $venue_names = array(), $v2 = false) {
         $time = self::chosen_time($groups);
         $out = '';
-        if (count($groups) > 1) {
+        if ($v2 && count($groups) > 1) {
+            // 2.3.0 (layout 3.1, 3.5): the times as real buttons, the list's heading names the time.
+            $out .= self::time_buttons($groups, $time, array()) . '<h2>' . esc_html('Coming ' . $unit[1] . ', ' . $groups[$time]) . '</h2>';
+        } elseif (count($groups) > 1) {
             $out .= '<p class="murvc-book-times">';
             foreach ($groups as $group => $label) {
                 $out .= $group === $time
@@ -1416,7 +1790,7 @@ class TeamOversight_Program_Booking {
         } elseif ($time !== '') {
             $out .= '<p class="murvc-book-times">' . esc_html($groups[$time]) . '</p>';
         }
-        $out .= '<h2>' . esc_html('Coming ' . $unit[1]) . '</h2><ul class="murvc-book-list">';
+        $out .= ($v2 && count($groups) > 1 ? '' : '<h2>' . esc_html('Coming ' . $unit[1]) . '</h2>') . '<ul class="murvc-book-list">';
         $any = false;
         foreach ($rows as $row) {
             if ($row['group'] !== $time) {
@@ -1566,8 +1940,19 @@ class TeamOversight_Program_Booking {
      * either). An account with no first or last name is asked to add them
      * and gets no Add form. The time and places form is drawn only when there
      * is something to choose (two or more times, or more than one place).
+     *
+     * 2.3.0 (layout 3.2, 3.3): with $head (the price, cut-off, changes line,
+     * ladder and venue lines; given only while Move or Refund now is open)
+     * the page is the new layout: the notices in #murvc-book-done, Your
+     * bookings as an h2 section, the awaiting and cart boxes, then h2 Book
+     * Sundays (Book more Sundays once one is booked) with $head under it, the
+     * time buttons, the places form, the shortcuts and Pick your own dates,
+     * the Add form with h3 Coming Sundays over the list. A step (?cant=ITEM,
+     * ?swap=ITEM; ?cancel=ITEM reads as cant) is drawn instead of the page.
+     * Without $head the page is 2.2.0's.
      */
-    private static function render_member($key, array $setup, array $rows, array $groups, array $unit, array $venue_names = array()) {
+    private static function render_member($key, array $setup, array $rows, array $groups, array $unit, array $venue_names = array(), $head = null) {
+        $v2 = is_string($head);
         $user_id = get_current_user_id();
         $name = self::program_name($key);
         $max_places = max(1, intval($setup['max_places']));
@@ -1583,22 +1968,52 @@ class TeamOversight_Program_Booking {
         // 2.2.0: Your bookings opens when the page comes from a change (the Change view, or a notice after a post).
         $swap_item = isset($_GET[self::SWAP_ARG]) && is_scalar($_GET[self::SWAP_ARG]) ? absint(wp_unslash((string) $_GET[self::SWAP_ARG])) : 0;
         $cancel_item = isset($_GET[self::CANCEL_ARG]) && is_scalar($_GET[self::CANCEL_ARG]) ? absint(wp_unslash((string) $_GET[self::CANCEL_ARG])) : 0;
+        $cant_item = isset($_GET[self::CANT_ARG]) && is_scalar($_GET[self::CANT_ARG]) ? absint(wp_unslash((string) $_GET[self::CANT_ARG])) : 0;
         $flash = false;
         if (function_exists('wc_print_notices') && WC()->session) {
             $flash = function_exists('wc_notice_count') && wc_notice_count() > 0;
-            $out .= (string) wc_print_notices(true);
+            if ($v2) {
+                // 2.3.0 (layout 12.3): every post lands on #murvc-book-done; a refusal is an alert.
+                $alert = function_exists('wc_notice_count') && wc_notice_count('error') > 0;
+                $printed = (string) wc_print_notices(true);
+                if ($printed !== '') {
+                    $out .= '<div id="murvc-book-done" class="murvc-book-notices" tabindex="-1" role="' . ($alert ? 'alert' : 'status') . '">' . $printed . '</div>';
+                }
+            } else {
+                $out .= (string) wc_print_notices(true);
+            }
         }
-        if ($swap_item > 0) {
-            $out .= self::render_change_view($key, $swap_item, $user_id);
-        } elseif ($cancel_item > 0) {
-            $out .= self::render_cancel_view($key, $cancel_item, $user_id);
+        if ($v2) {
+            // 2.3.0 (layout 3.3, 5.6): a step is drawn instead of the page.
+            if ($swap_item > 0) {
+                $step = self::render_move_step($key, $swap_item, $user_id, $unit);
+                return $out . ($step !== '' ? $step : self::render_cant_view($key, $swap_item, $user_id, $unit));
+            }
+            if ($cant_item > 0 || $cancel_item > 0) {
+                return $out . self::render_cant_view($key, $cant_item > 0 ? $cant_item : $cancel_item, $user_id, $unit);
+            }
+        } elseif ($swap_item > 0 || $cancel_item > 0 || $cant_item > 0) {
+            // 2.3.0: nothing is open to this account, so a step link reads as 2.2.0's views did then.
+            $item = $swap_item > 0 ? $swap_item : ($cancel_item > 0 ? $cancel_item : $cant_item);
+            $problem = '';
+            if (class_exists('TeamOversight_Program_Changes')) {
+                $problem = $swap_item > 0 || $cant_item > 0
+                    ? (string) TeamOversight_Program_Changes::swap_view($key, $item, $user_id)['problem']
+                    : (string) TeamOversight_Program_Changes::cancel_view($key, $item, $user_id)['problem'];
+            }
+            $problem = $problem !== '' ? $problem : 'Members can\'t change bookings for this program right now.';
+            $out .= $cancel_item > 0 && $swap_item === 0
+                ? '<div class="murvc-book-box murvc-book-change murvc-book-cancel" id="murvc-book-cancel"><h2>Cancel a session</h2><p>' . esc_html($problem)
+                    . '</p><p><a href="' . esc_url($url . '#murvc-book-yours') . '">Back to your bookings</a></p></div>'
+                : '<div class="murvc-book-box murvc-book-change" id="murvc-book-change"><h2>Change a session</h2><p>' . esc_html($problem)
+                    . '</p><p><a href="' . esc_url($url) . '">Back to your bookings</a></p></div>';
         }
 
         // This account's own lines (one player per account: keyed on the session).
         $lines = self::account_lines($key, $user_id);
         $paid = array();
         $awaiting = array();
-        $mine = array('paid' => array(), 'awaiting' => 0);
+        $mine = array('paid' => array(), 'awaiting' => 0, 'orders' => array());
         foreach ($lines as $line) {
             if ($line['product_id'] !== $current) {
                 continue;
@@ -1610,6 +2025,7 @@ class TeamOversight_Program_Booking {
             } else {
                 $awaiting[$index] = (isset($awaiting[$index]) ? $awaiting[$index] : 0) + $line['qty'];
                 $mine['awaiting']++;
+                $mine['orders'][intval($line['order_id'])] = true;
             }
         }
         $cart_lines = self::cart_lines($key);
@@ -1620,6 +2036,20 @@ class TeamOversight_Program_Booking {
             $in_cart[(string) $line['variation_id']] = true;
             $cart_cents[] = $line['full_cents'];
             $cart_qty[] = $line['qty'];
+        }
+        // 2.3.0 (layout 3.5): a date the account has booked at another time, by date => start.
+        $booked_at = array();
+        if ($v2 && count($groups) > 1) {
+            $slots = array();
+            foreach ($rows as $row) {
+                $slots[intval($row['id'])] = $row;
+            }
+            foreach ($mine['paid'] as $line) {
+                $vid = intval($line['variation_id']);
+                if (isset($slots[$vid])) {
+                    $booked_at[$slots[$vid]['date']][$slots[$vid]['group']] = (string) $slots[$vid]['slot'];
+                }
+            }
         }
 
         // Each listed session's state for this account (all time groups: the nudge counts them all).
@@ -1661,7 +2091,25 @@ class TeamOversight_Program_Booking {
         // time's. The script sends the form as soon as a time or the places change and hides its Show
         // button, which stays for a browser without JavaScript.
         $choose_time = count($groups) > 1;
-        if (!empty($rows) && ($choose_time || $max_places > 1)) {
+        $choose = '';
+        if ($v2) {
+            // 2.3.0 (layout 3.5): the time buttons, then the places form with its own Show button
+            // (no submit on change).
+            if (!empty($rows) && $choose_time) {
+                $choose .= self::time_buttons($groups, $view['time'], self::view_query($view));
+            } elseif (!empty($rows) && $view['time'] !== '') {
+                $choose .= '<p class="murvc-book-times">' . esc_html($groups[$view['time']]) . '</p>';
+            }
+            if (!empty($rows) && $max_places > 1) {
+                $choose .= '<form method="get" action="' . esc_url($url) . '" class="murvc-book-places">' . self::url_hidden_fields($url);
+                foreach (self::view_query($view, array('places' => '')) as $carry => $value) {
+                    $choose .= '<input type="hidden" name="' . esc_attr($carry) . '" value="' . esc_attr($value) . '">';
+                }
+                $choose .= '<p><label>Places <input type="number" name="places" min="1" max="' . $max_places . '" value="' . intval($view['places']) . '" style="width: 70px;"></label> '
+                    . '<span class="murvc-book-note">' . esc_html('(you plus up to ' . ($max_places - 1) . ' guest' . ($max_places - 1 === 1 ? '' : 's') . ')') . '</span> '
+                    . '<button type="submit" class="murvc-book-btn murvc-book-btn-secondary">' . esc_html('Show ' . $unit[1]) . '</button></p></form>';
+            }
+        } elseif (!empty($rows) && ($choose_time || $max_places > 1)) {
             $out .= '<form method="get" action="' . esc_url($url) . '" class="murvc-book-choose" id="murvc-book-choose">' . self::url_hidden_fields($url);
             if ($choose_time) {
                 $out .= '<fieldset><legend>Time</legend>';
@@ -1694,25 +2142,51 @@ class TeamOversight_Program_Booking {
                 $coming[] = $line;
             }
         }
-        if (!empty($coming)) {
-            $out .= self::your_bookings($key, $setup, $coming, $unit, $user_id, $flash || $swap_item > 0 || $cancel_item > 0);
-            // 2.1.0: while the club calendar is on and its page is set, one line under the bookings.
-            if (class_exists('TeamOversight_Calendar') && method_exists('TeamOversight_Calendar', 'on') && method_exists('TeamOversight_Calendar', 'page_url')
-                && TeamOversight_Calendar::on()) {
-                $calendar_url = (string) TeamOversight_Calendar::page_url();
-                if ($calendar_url !== '') {
-                    $out .= '<p class="murvc-book-calendar">Put your sessions in your phone\'s calendar: <a href="' . esc_url($calendar_url) . '">My calendar</a></p>';
+        if ($v2) {
+            if (!empty($coming)) {
+                $out .= self::your_bookings_section($key, $setup, $coming, $unit, $user_id);
+            }
+            // 2.3.0 (layout 4.5): each a box with a bold first line and one link.
+            if ($mine['awaiting'] > 0) {
+                $n = $mine['awaiting'];
+                $orders = array_map(function ($id) {
+                    return '#' . intval($id);
+                }, array_keys($mine['orders']));
+                $last = array_pop($orders);
+                $on = empty($orders) ? 'order ' . $last : 'orders ' . implode(', ', $orders) . ' and ' . $last;
+                $out .= '<div class="murvc-book-callout murvc-book-awaiting"><p><strong>' . esc_html('Awaiting payment: ' . $n . ' ' . ($n === 1 ? $unit[0] : $unit[1]) . ' on ' . $on . '.') . '</strong> '
+                    . esc_html(($n === 1 ? 'It isn\'t' : 'They aren\'t') . ' booked until the order is paid.') . '</p>'
+                    . '<p><a class="murvc-book-btn murvc-book-btn-link" href="' . esc_url(wc_get_account_endpoint_url('orders')) . '">Pay in My account</a></p></div>';
+            }
+            if (!empty($cart_lines)) {
+                $n = count($cart_lines);
+                $out .= '<div class="murvc-book-callout murvc-book-incart"><p><strong>' . esc_html('In your cart: ' . $n . ' ' . ($n === 1 ? $unit[0] : $unit[1]) . '.') . '</strong> '
+                    . esc_html(($n === 1 ? 'It isn\'t booked until you pay, and a cart doesn\'t hold places: someone else can book it first.'
+                        : 'They aren\'t booked until you pay, and a cart doesn\'t hold places: someone else can book them first.')) . '</p>'
+                    . '<p><a class="murvc-book-btn murvc-book-btn-link" href="' . esc_url(wc_get_cart_url()) . '">Go to cart</a></p></div>';
+            }
+            $out .= '<h2 class="murvc-book-head">' . esc_html((empty($coming) ? 'Book ' : 'Book more ') . $unit[1]) . '</h2>' . $head . $choose;
+        } else {
+            if (!empty($coming)) {
+                $out .= self::your_bookings($key, $setup, $coming, $unit, $user_id, $flash || $swap_item > 0 || $cancel_item > 0);
+                // 2.1.0: while the club calendar is on and its page is set, one line under the bookings.
+                if (class_exists('TeamOversight_Calendar') && method_exists('TeamOversight_Calendar', 'on') && method_exists('TeamOversight_Calendar', 'page_url')
+                    && TeamOversight_Calendar::on()) {
+                    $calendar_url = (string) TeamOversight_Calendar::page_url();
+                    if ($calendar_url !== '') {
+                        $out .= '<p class="murvc-book-calendar">Put your sessions in your phone\'s calendar: <a href="' . esc_url($calendar_url) . '">My calendar</a></p>';
+                    }
                 }
             }
-        }
-        if ($mine['awaiting'] > 0) {
-            $out .= '<p class="murvc-book-note">' . esc_html($mine['awaiting'] . ' awaiting payment: pay or cancel ' . ($mine['awaiting'] === 1 ? 'it' : 'them') . ' in ')
-                . '<a href="' . esc_url(wc_get_account_endpoint_url('orders')) . '">My account</a>.</p>';
-        }
-        if (!empty($cart_lines)) {
-            $n = count($cart_lines);
-            $out .= '<p class="murvc-book-incart">' . esc_html('In your cart: ' . $n . ' ' . ($n === 1 ? $unit[0] : $unit[1]) . ' of ' . $name . '.')
-                . ' <a href="' . esc_url(wc_get_cart_url()) . '">View cart</a></p>';
+            if ($mine['awaiting'] > 0) {
+                $out .= '<p class="murvc-book-note">' . esc_html($mine['awaiting'] . ' awaiting payment: pay or cancel ' . ($mine['awaiting'] === 1 ? 'it' : 'them') . ' in ')
+                    . '<a href="' . esc_url(wc_get_account_endpoint_url('orders')) . '">My account</a>.</p>';
+            }
+            if (!empty($cart_lines)) {
+                $n = count($cart_lines);
+                $out .= '<p class="murvc-book-incart">' . esc_html('In your cart: ' . $n . ' ' . ($n === 1 ? $unit[0] : $unit[1]) . ' of ' . $name . '.')
+                    . ' <a href="' . esc_url(wc_get_cart_url()) . '">View cart</a></p>';
+            }
         }
 
         if (empty($rows)) {
@@ -1758,20 +2232,25 @@ class TeamOversight_Program_Booking {
                 $href = add_query_arg(self::view_query($view, array('range' => $range, 'from' => '', 'to' => '')), $url);
                 $out .= '<a class="button murvc-book-secondary' . ($view['range'] === $range ? ' is-current' : '') . '" href="' . esc_url($href) . '">' . esc_html($label) . '</a> ';
             }
-            $out .= '</p><form method="get" action="' . esc_url($url) . '" class="murvc-book-dates">' . self::url_hidden_fields($url);
+            $out .= '</p>';
+            // 2.3.0 (layout 3.2): the From/to form folded under Pick your own dates.
+            $out .= $v2 ? '<details class="murvc-book-pickdates"' . ($view['range'] === 'dates' ? ' open' : '') . '><summary>Pick your own dates</summary>' : '';
+            $out .= '<form method="get" action="' . esc_url($url) . '" class="murvc-book-dates">' . self::url_hidden_fields($url);
             foreach (self::view_query($view, array('range' => 'dates', 'from' => '', 'to' => '')) as $arg => $value) {
                 $out .= '<input type="hidden" name="' . esc_attr($arg) . '" value="' . esc_attr($value) . '">';
             }
             $out .= '<label>From <input type="date" name="from" value="' . esc_attr($view['from']) . '"></label> '
                 . '<label>to <input type="date" name="to" value="' . esc_attr($view['to']) . '"></label> '
                 . '<button type="submit" class="button murvc-book-secondary">Choose dates</button></form>';
+            $out .= $v2 ? '</details>' : '';
             if ($more) {
                 $out .= '<p class="murvc-book-note">' . esc_html('Add at most ' . self::MAX_PER_ADD . ' at a time: the first ' . self::MAX_PER_ADD . ' are ticked.') . '</p>';
             }
         }
 
         // The list, inside the Add form when something can be ticked.
-        $list = '<ul class="murvc-book-list">';
+        $list = $v2 ? '<h3 class="murvc-book-coming">' . esc_html('Coming ' . $unit[1] . (count($groups) > 1 && isset($groups[$view['time']]) ? ', ' . $groups[$view['time']] : '')) . '</h3>' : '';
+        $list .= '<ul class="murvc-book-list">';
         $previous = '';
         $ticked_cents = array();
         foreach ($group_rows as $row) {
@@ -1788,10 +2267,20 @@ class TeamOversight_Program_Booking {
                 'cancelled' => 'Cancelled by the club',
                 'closed' => 'Bookings closed',
                 'booked' => 'Booked',
-                'cart' => 'In your cart',
+                'cart' => $v2 ? 'In your cart, not booked yet' : 'In your cart',
                 'awaiting' => 'Awaiting payment',
                 'full' => ($free > 0 ? 'Only ' . $free . ' left' : 'Full'),
             );
+            // 2.3.0 (layout 3.5): booked at another time on this date.
+            $elsewhere = '';
+            if (isset($booked_at[$row['date']])) {
+                foreach ($booked_at[$row['date']] as $group => $slot) {
+                    if ($group !== $row['group']) {
+                        $elsewhere = 'Booked at ' . TeamOversight_Program_Sessions::time_label($slot);
+                        break;
+                    }
+                }
+            }
             if (($state === 'open' || $state === 'have') && $can_tick) {
                 $is_ticked = isset($ticked[$row['date']]);
                 if ($is_ticked) {
@@ -1810,12 +2299,15 @@ class TeamOversight_Program_Booking {
                     }
                     $flag = self::places_span($free);
                 }
+                if ($elsewhere !== '') {
+                    $note = $elsewhere . ($note !== '' ? '. ' . $note : '');
+                }
                 $list .= '<li class="murvc-book-row is-' . $state . '"><label><input type="checkbox" name="dates[]" value="' . esc_attr($row['date']) . '" data-cents="' . intval($row['full_cents']) . '"' . ($is_ticked ? ' checked' : '') . '> '
                     . '<span class="murvc-book-date">' . esc_html($label) . '</span></label>'
                     . self::venue_span($venue_names, $row['id'])
                     . ($note !== '' ? ' <span class="murvc-book-state">' . esc_html($note) . '</span>' : '') . $flag . '</li>';
             } else {
-                $text = isset($words[$state]) ? $words[$state] : '';
+                $text = isset($words[$state]) ? $words[$state] : $elsewhere;
                 $flag = isset($words[$state]) ? '' : self::places_span($free);
                 $list .= '<li class="murvc-book-row is-' . esc_attr($state) . '"><span class="murvc-book-date">' . esc_html($label) . '</span>'
                     . self::venue_span($venue_names, $row['id'])
@@ -1845,6 +2337,7 @@ class TeamOversight_Program_Booking {
 
         $action = add_query_arg(self::view_query($view), $url);
         $out .= '<form method="post" action="' . esc_url($action) . '" id="murvc-book-add" class="murvc-book-add"'
+            . ($v2 ? ' tabindex="-1"' : '')
             . ' data-tiers="' . esc_attr(implode(',', $tier_attr)) . '"'
             . ' data-in-cart="' . esc_attr(implode(',', $cart_attr)) . '"'
             . ' data-places="' . $places . '"'
@@ -1948,6 +2441,42 @@ class TeamOversight_Program_Booking {
         .murvc-book .murvc-book-mine-why { color: var(--mb-muted); font-size: 0.92em; }
         .murvc-book .murvc-book-change h2 { margin-top: 0; }
         .murvc-book .murvc-book-change .murvc-book-keep { margin-left: 10px; }
+        .murvc-book-v2 .murvc-book-sr { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+        .murvc-book-v2 .murvc-book-btn, .murvc-book-v2 a.murvc-book-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; padding: 0.45em 1.1em; border: 2px solid var(--wp--preset--color--accent-2, #1f4e9c); border-radius: 6px; background: var(--wp--preset--color--accent-2, #1f4e9c); color: #fff; font-weight: 700; font-size: 1em; line-height: 1.25; text-decoration: none; text-transform: none; letter-spacing: normal; box-shadow: none; cursor: pointer; }
+        .murvc-book-v2 .murvc-book-btn:hover, .murvc-book-v2 .murvc-book-btn:focus { background: var(--wp--preset--color--accent-3, #0f2a52); border-color: var(--wp--preset--color--accent-3, #0f2a52); color: #fff; }
+        .murvc-book-v2 .murvc-book-btn-secondary, .murvc-book-v2 .murvc-book-btn-time { background: #fff; color: var(--wp--preset--color--accent-2, #1f4e9c); }
+        .murvc-book-v2 .murvc-book-btn-time.is-on { background: var(--wp--preset--color--accent-2, #1f4e9c); color: #fff; }
+        .murvc-book-v2 .murvc-book-btn:focus-visible, .murvc-book-v2 summary:focus-visible, .murvc-book-v2 [tabindex="-1"]:focus-visible { outline: 3px solid var(--wp--preset--color--accent-1, #c8102e); outline-offset: 3px; }
+        .murvc-book-v2 .murvc-book-timeset .murvc-book-btn { margin: 0 6px 6px 0; }
+        .murvc-book-v2 .is-cart .murvc-book-state { color: var(--mb-muted); font-weight: 400; }
+        .murvc-book-v2 .murvc-book-showing { font-weight: 400; margin-left: 4px; }
+        .murvc-book-v2 .murvc-book-yours { margin: 0 0 24px; }
+        .murvc-book-v2 .murvc-book-yours-sum { margin: 0 0 6px; }
+        .murvc-book-v2 .murvc-book-mine-row { flex-wrap: nowrap; justify-content: space-between; gap: 12px; padding: 8px 0; }
+        .murvc-book-v2 .murvc-book-mine-info { display: flex; flex-direction: column; gap: 2px; }
+        .murvc-book-v2 .murvc-book-mine-time, .murvc-book-v2 .murvc-book-mine-state { color: var(--mb-muted); font-size: 0.92em; }
+        .murvc-book-v2 .murvc-book-mine-state.is-club { color: var(--mb-bad); }
+        .murvc-book-v2 .murvc-book-cant-form { margin: 0; flex: 0 0 auto; }
+        .murvc-book-v2 .murvc-book-more summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; color: var(--wp--preset--color--accent-2, #1f4e9c); font-weight: 600; }
+        .murvc-book-v2 .murvc-book-notices { margin: 0 0 16px; }
+        .murvc-book-v2 .murvc-book-callout { border: 1px solid var(--mb-line); border-left: 4px solid var(--wp--preset--color--accent-2, #1f4e9c); background: var(--mb-tint); padding: 10px 14px; margin: 0 0 16px; }
+        .murvc-book-v2 .murvc-book-callout p { margin: 0 0 8px; }
+        .murvc-book-v2 .murvc-book-callout p:last-child { margin-bottom: 0; }
+        .murvc-book-v2 .murvc-book-pickdates { margin: 0 0 10px; }
+        .murvc-book-v2 .murvc-book-pickdates summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; font-weight: 600; }
+        .murvc-book-v2 .murvc-book-step h2 { margin-top: 0; }
+        .murvc-book-v2 .murvc-book-opts { display: grid; grid-template-columns: 1fr; gap: 14px; margin: 14px 0; }
+        @media (min-width: 720px) { .murvc-book-v2 .murvc-book-opts { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); } }
+        .murvc-book-v2 .murvc-book-opt { border: 1px solid var(--mb-line); border-radius: 8px; padding: 14px 16px; background: #fff; }
+        .murvc-book-v2 .murvc-book-opt.is-off { background: var(--mb-tint); border-style: dashed; }
+        .murvc-book-v2 .murvc-book-opt h3 { margin: 0 0 6px; font-size: 1.1em; }
+        .murvc-book-v2 .murvc-book-opt p { margin: 0 0 8px; }
+        .murvc-book-v2 .murvc-book-opt-value { font-size: 20px; font-weight: 700; }
+        .murvc-book-v2 .murvc-book-opt-go { margin: 0 0 6px; }
+        .murvc-book-v2 .murvc-book-month { margin: 0 0 12px; }
+        .murvc-book-v2 .murvc-book-contact, .murvc-book-v2 .murvc-book-back a { color: var(--wp--preset--color--accent-2, #1f4e9c); font-weight: 600; text-decoration: underline; }
+        .murvc-book-v2 .murvc-book-back a { display: inline-flex; align-items: center; min-height: 44px; }
+        @media (max-width: 360px) { .murvc-book-v2 .murvc-book-mine-row { flex-wrap: wrap; } .murvc-book-v2 .murvc-book-cant-form, .murvc-book-v2 .murvc-book-cant-form .murvc-book-btn, .murvc-book-v2 .murvc-book-opt-go .murvc-book-btn { width: 100%; } }
         </style>';
     }
 
@@ -2139,10 +2668,14 @@ class TeamOversight_Program_Booking {
         $result['message'] = (string) $answer['message'];
         $result['state'] = (string) $answer['state'];
         $result['change_id'] = intval($answer['change_id']);
+        // 2.3.0 (layout 12.3, engine 11): a refusal that the step can show again goes back to it
+        // (back 'view': the Move step; 'cant': the Can't make it screen), everything else to the notices.
         if ($answer['back'] === 'view' && $item_id > 0) {
-            $result['redirect'] = $action === 'cancel'
-                ? add_query_arg(self::CANCEL_ARG, $item_id, self::page_url()) . '#murvc-book-cancel'
-                : add_query_arg(self::SWAP_ARG, $item_id, self::page_url()) . '#murvc-book-change';
+            $result['redirect'] = add_query_arg(self::SWAP_ARG, $item_id, self::page_url()) . '#murvc-book-step';
+        } elseif ($answer['back'] === 'cant' && $item_id > 0) {
+            $result['redirect'] = add_query_arg(self::CANT_ARG, $item_id, self::page_url()) . '#murvc-book-step';
+        } else {
+            $result['redirect'] = self::page_url() . '#murvc-book-done';
         }
         $notice($result['message'], $result['ok'] ? 'success' : 'error');
         return $result;
@@ -2209,7 +2742,7 @@ class TeamOversight_Program_Booking {
             'range' => preg_match('/^(next|month|nextmonth|season|dates|b\d{1,2})$/D', self::posted($post, 'range')) ? self::posted($post, 'range') : '',
             'from' => TeamOversight_Program_Sessions::parse_input_date(self::posted($post, 'from')),
             'to' => TeamOversight_Program_Sessions::parse_input_date(self::posted($post, 'to')),
-        )), self::page_url());
+        )), self::page_url()) . '#murvc-book-done'; // 2.3.0 (layout 12.3): back to the notices.
         // 1.86.1: the booking is the account holder's, by the name on the account, ticked.
         $holder = self::holder_name($user_id);
         if ($holder === '') {
