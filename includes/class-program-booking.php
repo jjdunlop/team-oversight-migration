@@ -2634,7 +2634,8 @@ class TeamOversight_Program_Booking {
      * Returns array(ok, message, redirect, state, change_id).
      */
     private static function process_change($action, array $post, $user_id) {
-        $result = array('ok' => false, 'message' => '', 'redirect' => self::page_url(), 'state' => '', 'change_id' => 0);
+        // 2.3.0 (layout 12.3): a refusal before the engine goes back to the notices too.
+        $result = array('ok' => false, 'message' => '', 'redirect' => self::page_url() . '#murvc-book-done', 'state' => '', 'change_id' => 0);
         $item_id = absint(self::posted($post, 'item'));
         $key = sanitize_key(self::posted($post, 'program'));
         $notice = function ($message, $type) {
