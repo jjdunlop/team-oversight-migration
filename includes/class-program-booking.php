@@ -1415,7 +1415,8 @@ class TeamOversight_Program_Booking {
         });
         $show_venue = count($codes) > 1 && class_exists('TeamOversight_Venues');
         $open = $paused ? array('move' => false, 'refund' => false) : self::outcomes($key, $user_id);
-        $facts = ($open['move'] || $open['refund']) ? TeamOversight_Program_Changes::read_lines(wp_list_pluck($lines, 'item_id')) : array();
+        // While paused the rows keep the club-cancelled words (2.3.0 check), with no button.
+        $facts = ($open['move'] || $open['refund'] || $paused) ? TeamOversight_Program_Changes::read_lines(wp_list_pluck($lines, 'item_id')) : array();
         $n = count($rows);
         $first = (string) $rows[0]['line']['date'];
         $last = (string) $rows[$n - 1]['line']['date'];
@@ -1454,6 +1455,8 @@ class TeamOversight_Program_Booking {
                     $li .= ' <span class="murvc-book-mine-state' . (strpos($act['state'], 'club_') === 0 ? ' is-club' : '') . '">' . esc_html($state) . '</span>';
                 }
                 $button = $act['swap'] || $act['cancel'] || $act['credit'] || $act['late'] || $act['explain'];
+            } elseif ($paused && isset($facts[$item_id]) && is_array($facts[$item_id]['row']) && $facts[$item_id]['row']['state'] === 'cancelled') {
+                $li .= ' <span class="murvc-book-mine-state is-club">' . esc_html(TeamOversight_Program_Changes::club_row_words($facts[$item_id])) . '</span>';
             }
             $li .= '</div>';
             if ($button) {
@@ -1624,7 +1627,8 @@ class TeamOversight_Program_Booking {
                                 . '<p class="murvc-book-note">' . esc_html('Your place goes back on sale. This can\'t be undone.') . '</p>');
                 }
             } else {
-                $cards .= '<p class="murvc-book-opt-value">Not available</p><p>' . self::words_html(TeamOversight_Program_Changes::problem_words($f['code'], array(), 0, 'cancel')) . '</p>';
+                $off = isset($f['words']) && $f['words'] !== '' ? (string) $f['words'] : TeamOversight_Program_Changes::problem_words($f['code'], array(), 0, 'cancel');
+                $cards .= '<p class="murvc-book-opt-value">Not available</p><p>' . self::words_html($off) . '</p>';
             }
             $cards .= '</div>';
         }
@@ -2457,7 +2461,11 @@ class TeamOversight_Program_Booking {
         .murvc-book-v2 .murvc-book-mine-time, .murvc-book-v2 .murvc-book-mine-state { color: var(--mb-muted); font-size: 0.92em; }
         .murvc-book-v2 .murvc-book-mine-state.is-club { color: var(--mb-bad); }
         .murvc-book-v2 .murvc-book-cant-form { margin: 0; flex: 0 0 auto; }
-        .murvc-book-v2 .murvc-book-more summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; color: var(--wp--preset--color--accent-2, #1f4e9c); font-weight: 600; }
+        .murvc-book-v2 .murvc-book-more { margin: 8px 0 0; }
+        .murvc-book-v2 .murvc-book-more summary { cursor: pointer; list-style: none; display: flex; align-items: center; justify-content: center; min-height: 44px; padding: 0.45em 1.1em; border: 2px solid var(--wp--preset--color--accent-2, #1f4e9c); border-radius: 6px; background: #fff; color: var(--wp--preset--color--accent-2, #1f4e9c); font-weight: 700; text-align: center; }
+        .murvc-book-v2 .murvc-book-more summary::-webkit-details-marker { display: none; }
+        .murvc-book-v2 .murvc-book-more summary:hover { background: var(--mb-tint); }
+        .murvc-book-v2 .murvc-book-more[open] summary { margin-bottom: 6px; }
         .murvc-book-v2 .murvc-book-notices { margin: 0 0 16px; }
         .murvc-book-v2 .murvc-book-callout { border: 1px solid var(--mb-line); border-left: 4px solid var(--wp--preset--color--accent-2, #1f4e9c); background: var(--mb-tint); padding: 10px 14px; margin: 0 0 16px; }
         .murvc-book-v2 .murvc-book-callout p { margin: 0 0 8px; }
@@ -2692,7 +2700,8 @@ class TeamOversight_Program_Booking {
         $setup = TeamOversight_Program_Setup::get($key);
         $max_places = max(1, intval($setup['max_places']));
         $one_place = $max_places === 1;
-        $result = array('ok' => false, 'added' => 0, 'skipped' => array(), 'message' => '', 'redirect' => self::page_url());
+        // 2.3.0 check (layout 12.3): an early refusal lands on the notices too.
+        $result = array('ok' => false, 'added' => 0, 'skipped' => array(), 'message' => '', 'redirect' => self::page_url() . '#murvc-book-done');
         $refuse = function ($message) use (&$result) {
             $result['message'] = $message;
             wc_add_notice(esc_html($message), 'error');

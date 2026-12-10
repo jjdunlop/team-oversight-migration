@@ -1638,7 +1638,7 @@ class TeamOversight_Program_Setup {
     const CONTACT_ACTION = 'murvc_program_contact';
     const CONTACT_FLASH_PREFIX = 'murvc_program_contact_flash_';
     const CONTACT_URL_MAX = 500;
-    const CONTACT_URL_REFUSAL = 'Type the full address of the page, starting with https://, or leave it empty.';
+    const CONTACT_URL_REFUSAL = 'Type the full address of a page on this site, starting with https://, or leave it empty.';
 
     /**
      * The Contact the committee link the Book page draws after every Ask
@@ -1652,8 +1652,10 @@ class TeamOversight_Program_Setup {
 
     /**
      * A typed address as it would be stored: '' for empty, the address for
-     * an absolute http(s) address with a host that esc_url_raw() leaves as it
-     * is, else null (refused). Pure.
+     * an absolute http(s) address on this site's host (home_url()'s, a
+     * leading www. ignored on either side; layout 15.4: a page on the site)
+     * that esc_url_raw() leaves as it is, else null (refused). Reads no
+     * option.
      */
     public static function clean_contact_url($url) {
         $url = trim((string) $url);
@@ -1665,6 +1667,14 @@ class TeamOversight_Program_Setup {
         }
         $parts = wp_parse_url($url);
         if (!is_array($parts) || !isset($parts['scheme'], $parts['host']) || !in_array(strtolower($parts['scheme']), array('http', 'https'), true) || $parts['host'] === '') {
+            return null;
+        }
+        $site = wp_parse_url(home_url('/'), PHP_URL_HOST);
+        $bare = function ($host) {
+            $host = strtolower((string) $host);
+            return strpos($host, 'www.') === 0 ? substr($host, 4) : $host;
+        };
+        if (!is_string($site) || $site === '' || $bare($parts['host']) !== $bare($site)) {
             return null;
         }
         return esc_url_raw($url, array('http', 'https')) === $url ? $url : null;
@@ -1742,7 +1752,7 @@ class TeamOversight_Program_Setup {
             $words = !empty($flash['ok']) ? (!empty($flash['changed']) ? 'Saved.' : 'Nothing changed.') : implode(' ', array_map('strval', (array) $flash['errors']));
             $out .= '<div class="notice ' . (!empty($flash['ok']) ? 'notice-success' : 'notice-error') . ' inline"><p>' . esc_html($words) . '</p></div>';
         }
-        $out .= '<p>The Book page puts a Contact the committee link after every sentence that asks a member to ask the committee (a late change, a booking it can\'t change). Leave it empty for no link.</p>'
+        $out .= '<p>The Book page puts a Contact the committee link after every sentence that asks a member to ask the committee (a late change, a booking it can\'t change). Use a page on this site, such as the contact page. Leave it empty for no link.</p>'
             . '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">'
             . '<p><label for="murvc-program-contact-url"><strong>Contact page address</strong></label><br>'
             . '<input type="url" id="murvc-program-contact-url" name="contact_url" class="regular-text" maxlength="' . self::CONTACT_URL_MAX . '" value="' . esc_attr($value) . '" placeholder="https://"></p>'

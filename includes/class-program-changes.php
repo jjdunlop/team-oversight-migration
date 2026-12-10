@@ -123,6 +123,8 @@ class TeamOversight_Program_Changes {
     const NOT_HERE_WORDS = 'This booking can\'t be changed here. Ask the committee about it.';
     const REFUNDED_MOVE_WORDS = 'This booking has a refund on it, so it can\'t move.';
     const LATE_ASK_WORDS = 'Sick or injured? Ask the committee about it.';
+    // 2.3.0 check: the Refund now card of a line whose own refund failed before (or was left with the committee and handled).
+    const CLAIMED_BEFORE_WORDS = 'An earlier refund of this booking didn\'t go through. Ask the committee about it.';
     const PAUSED_WORDS = 'Changes are paused while bookings are closed.';
     // 2.3.0 (layout 6.2, before Credits): the My calendar line, "NAME: " before it and "Book page." after.
     const CALENDAR_LINE_WORDS = 'can\'t make a session? Press Can\'t make it on its';
@@ -912,9 +914,17 @@ class TeamOversight_Program_Changes {
             $out['from'] = intval($f['variation_id']);
             $out['deadline_ts'] = self::change_deadline_ts($setup, $row);
         }
+        // 2.3.0 check: a cancel claimed before stops the screen only while it is going through or
+        // went through. A failed row (no money moved, the booking stands) or an unknown one the
+        // committee has handled never blocks a move (rule 9), so the screen carries on: Move as
+        // usual, Refund now Not available with CLAIMED_BEFORE_WORDS.
         $existing = self::cancel_row_of($f);
+        $claimed_before = false;
         if (is_array($existing) && !in_array((string) $existing['state'], array('refused', 'busy'), true)) {
-            return $stop('cancel_claimed', self::existing_cancel_answer($existing)['message']);
+            if (in_array((string) $existing['state'], array('claimed', 'refunding', 'done', 'unrecorded'), true)) {
+                return $stop('cancel_claimed', self::existing_cancel_answer($existing)['message']);
+            }
+            $claimed_before = true;
         }
         $base = self::source_problem($key, $f, $setup, $user_id, 'cancel');
         if ($base === 'deadline' && is_array($out['row'])) {
@@ -927,9 +937,15 @@ class TeamOversight_Program_Changes {
         if ($base !== '') {
             return $stop($base, self::screen_words($base, $f));
         }
-        $money = $open['refund'] ? self::cancel_money($key, $f) : null;
-        if (is_array($money) && in_array($money['code'], array('order_busy', 'order_unsettled'), true)) {
+        $money = $open['refund'] && !$claimed_before ? self::cancel_money($key, $f) : null;
+        // Another change going through on the order stops every outcome (layout 5.4). Another
+        // line's refund left with the committee (order_unsettled) stops Refund now only: a move
+        // touches no money, and swap_line() takes it (2.3.0 check, as 2.2.0 did).
+        if (is_array($money) && $money['code'] === 'order_busy') {
             return $stop($money['code']);
+        }
+        if ($open['refund'] && $claimed_before) {
+            $money = array('code' => 'cancel_claimed', 'r' => 0, 'w' => null, 'paid' => 0);
         }
         $item = $f['item'];
         $order = $f['order'];
@@ -967,6 +983,8 @@ class TeamOversight_Program_Changes {
                 'order_paid' => intval($w['paid']),
                 'compare' => $compare,
                 'last_line' => intval($w['kept_count']) === 0,
+                // Not available words of their own ('' = problem_words() of the code).
+                'words' => $claimed_before ? self::CLAIMED_BEFORE_WORDS : '',
             );
         }
         return $out;
