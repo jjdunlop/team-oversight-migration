@@ -1347,6 +1347,11 @@ class TeamOversight_Program_Changes {
             'had_swaps' => $item->meta_exists(self::SWAPS_META),
             'swaps' => $f['swaps'],
         );
+        // 2.3.2: the line's year (named with it at checkout) is put back, or
+        // removed when it had none, with the session metas.
+        if (class_exists('TeamOversight_Line_Year')) {
+            $snap['session'][TeamOversight_Line_Year::META] = (string) $item->get_meta(TeamOversight_Line_Year::META, true);
+        }
         foreach ($item->get_meta_data() as $meta) {
             if (is_string($meta->key) && $meta->key !== '' && $meta->key[0] !== '_' && !array_key_exists($meta->key, $snap['visible'])) {
                 $snap['visible'][$meta->key] = $meta->value;
@@ -1378,6 +1383,12 @@ class TeamOversight_Program_Changes {
             $item->update_meta_data(TeamOversight_Program_Booking::META_DATE, (string) $to_row['date']);
             $item->update_meta_data(TeamOversight_Program_Booking::META_SLOT, (string) $to_row['slot']);
             $item->update_meta_data(TeamOversight_Program_Booking::META_END, (string) $to_row['end']);
+            // 2.3.2: a line named with its year at checkout follows the new
+            // session's year (set_product() just gave it the plain name); a
+            // line without one keeps the plain name, as before.
+            if (class_exists('TeamOversight_Line_Year')) {
+                TeamOversight_Line_Year::follow_session($item, (string) $to_row['date']);
+            }
             $swaps = $f['swaps'];
             $swaps[] = array(
                 'change' => intval($change_id),
@@ -3608,7 +3619,11 @@ class TeamOversight_Program_Changes {
                     $item->update_meta_data($meta_key, $value);
                 }
             }
-            $name = (string) $variation->get_name();
+            // 2.3.2: a line named with its year at checkout keeps the year in
+            // front, the year of its session date.
+            $name = class_exists('TeamOversight_Line_Year')
+                ? TeamOversight_Line_Year::name_for_relabel($item, (string) $variation->get_name())
+                : (string) $variation->get_name();
             if ($name !== '' && (string) $item->get_name() !== $name) {
                 $item->set_name($name);
             }

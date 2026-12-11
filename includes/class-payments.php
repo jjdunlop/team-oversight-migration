@@ -25,6 +25,13 @@ class TeamOversight_Payments {
 
     const PAYMENT_PRODUCT_OPTION = 'team_oversight_payment_product';
 
+    /**
+     * 2.3.2: an offer deposit's order line is named this at checkout (then
+     * the season in front: "2027 Club Fee Deposit"), whatever the payment
+     * product is called, so the accounts can tell a deposit from a payment.
+     */
+    const DEPOSIT_LINE_NAME = 'Club Fee Deposit';
+
     // Overdue reminder emails: master switch (default off), days between
     // reminders per person, per-user last-sent meta, daily cron hook.
     const REMINDERS_ENABLED_OPTION = 'team_oversight_overdue_reminders_enabled';
@@ -2006,18 +2013,68 @@ class TeamOversight_Payments {
             return;
         }
 
-        if (!is_user_logged_in()
-            || !isset($_POST['murvc_pay_nonce'])
-            || !wp_verify_nonce($_POST['murvc_pay_nonce'], 'murvc_pay_fees')) {
+        if (!is_user_logged_in()) {
             return;
+        }
+
+        // 2.3.2: the body is process_pay_post(), so the tests can run it.
+        $out = self::process_pay_post($_POST, get_current_user_id());
+        if (!empty($out['ok'])) {
+            // The notice names the total, whatever the number of season lines.
+            wp_safe_redirect(self::to_cart('Your club fee payment of ' . self::money_text($out['amount']) . ' is in your cart.'));
+            exit;
+        }
+    }
+
+    /**
+     * The pay box's post ($post as posted, slashed like $_POST) for
+     * $user_id, who must be the signed-in user (2.3.2: maybe_start_payment()'s
+     * body, public for the tests). The amount is worked out exactly as
+     * before: the choice resolved server-side (full, overdue or other),
+     * nothing below $1 or with nothing owing, never more than the balance.
+     * 2.3.2 (club decision, 11 Dec 2026): the amount is planned oldest
+     * season first over the member's invoices (plan_parts(), the same rule
+     * the order hook applies), and the cart gets ONE fee payment line PER
+     * SEASON (season_lines(), add_fee_payments_to_cart()), so each line is
+     * named with its season at checkout and applied only to that season when
+     * paid. A season that isn't a plain year makes it one line for every
+     * season, as before 2.3.2.
+     *
+     * Returns array(handled, ok, code, amount, lines): handled = a pay box
+     * post; ok = the cart holds the payment; code says why not ('user',
+     * 'nonce', 'product', 'amount', 'cart'; 'added' when ok); amount = the
+     * total (what the notice names); lines = what was planned for the cart,
+     * each array(amount, season), oldest season first, filled before the
+     * cart is touched (season '' for the one line of the old way).
+     */
+    public static function process_pay_post(array $post, $user_id) {
+        $out = array('handled' => false, 'ok' => false, 'code' => '', 'amount' => 0.0, 'lines' => array());
+        if (!isset($post['murvc_pay_action']) || $post['murvc_pay_action'] !== 'pay_fees') {
+            return $out;
+        }
+        $out['handled'] = true;
+
+        $user_id = intval($user_id);
+        if ($user_id <= 0 || get_current_user_id() !== $user_id) {
+            $out['code'] = 'user';
+            return $out;
+        }
+        if (!isset($post['murvc_pay_nonce']) || !wp_verify_nonce($post['murvc_pay_nonce'], 'murvc_pay_fees')) {
+            $out['code'] = 'nonce';
+            return $out;
         }
 
         $product = self::get_payment_product();
         if (!$product || !function_exists('WC')) {
-            return;
+            $out['code'] = 'product';
+            return $out;
         }
 
-        $user = wp_get_current_user();
+        $user = get_userdata($user_id);
+        if (!$user) {
+            $out['code'] = 'user';
+            return $out;
+        }
         $invoices = self::get_user_invoices($user);
         $total_outstanding = 0;
         foreach ($invoices as $invoice) {
@@ -2026,7 +2083,7 @@ class TeamOversight_Payments {
 
         // Resolve the chosen option server-side so the amount charged is
         // always the one the button named, with or without JS.
-        $choice = isset($_POST['murvc_pay_choice']) ? sanitize_text_field($_POST['murvc_pay_choice']) : 'other';
+        $choice = isset($post['murvc_pay_choice']) ? sanitize_text_field($post['murvc_pay_choice']) : 'other';
         if ($choice === 'full') {
             $amount = round($total_outstanding, 2);
         } elseif ($choice === 'overdue') {
@@ -2037,18 +2094,110 @@ class TeamOversight_Payments {
             }
             $amount = round(min($overdue, $total_outstanding), 2);
         } else {
-            $amount = round(floatval(isset($_POST['murvc_pay_amount']) ? $_POST['murvc_pay_amount'] : 0), 2);
+            $amount = round(floatval(isset($post['murvc_pay_amount']) ? $post['murvc_pay_amount'] : 0), 2);
         }
 
         if ($amount < 1 || $total_outstanding <= 0) {
-            return;
+            $out['code'] = 'amount';
+            return $out;
         }
         $amount = min($amount, round($total_outstanding, 2));
+        $out['amount'] = $amount;
 
-        if (self::add_fee_payment_to_cart($user, $amount)) {
-            wp_safe_redirect(self::to_cart('Your club fee payment of ' . self::money_text($amount) . ' is in your cart.'));
-            exit;
+        $lines = self::season_lines(array_reverse($invoices), $amount); // oldest season first
+        if ($lines === null) {
+            $out['lines'] = array(array('amount' => $amount, 'season' => ''));
+            $added = self::add_fee_payment_to_cart($user, $amount);
+        } else {
+            $out['lines'] = $lines;
+            $added = self::add_fee_payments_to_cart($user, $lines);
         }
+        $out['ok'] = (bool) $added;
+        $out['code'] = $added ? 'added' : 'cart';
+        return $out;
+    }
+
+    /**
+     * How $amount is spread over invoices, oldest season first (pure; 2.3.2:
+     * moved here from handle_payment_order(), which still uses it, so the
+     * cart's plan and the ledger can't drift). Each part: invoice_id,
+     * amount, over (false), season (the invoice's). An invoice owing nothing
+     * is skipped. Paid more than is owed (e.g. a cart left over from before a
+     * cash payment or fee change): the rest is one more part, over true, on
+     * the LAST invoice given (the newest), as credit for the treasurer to
+     * offset or refund. No invoices: no parts.
+     */
+    public static function plan_parts(array $invoices_oldest_first, $amount) {
+        $remaining = $amount;
+        $parts = array();
+        foreach ($invoices_oldest_first as $invoice) {
+            if ($remaining <= 0) {
+                break;
+            }
+            $outstanding = floatval($invoice->outstanding_amount);
+            if ($outstanding <= 0) {
+                continue;
+            }
+
+            $applied = min($remaining, $outstanding);
+            $parts[] = array('invoice_id' => $invoice->id, 'amount' => $applied, 'over' => false, 'season' => isset($invoice->season) ? (string) $invoice->season : '');
+            $remaining = round($remaining - $applied, 2);
+        }
+        if ($remaining >= 0.005 && !empty($invoices_oldest_first)) {
+            $newest = end($invoices_oldest_first);
+            $parts[] = array('invoice_id' => $newest->id, 'amount' => $remaining, 'over' => true, 'season' => isset($newest->season) ? (string) $newest->season : '');
+        }
+        return $parts;
+    }
+
+    /**
+     * 2.3.2: the cart lines for a payment of $amount: plan_parts() added up
+     * per season, each array(amount, season), oldest season first, in whole
+     * cents adding up to exactly $amount. null when any part's season isn't
+     * a plain year or nothing is planned (the caller then puts in one line
+     * with no season, as before 2.3.2). Pure.
+     */
+    public static function season_lines(array $invoices_oldest_first, $amount) {
+        $cents = array();
+        foreach (self::plan_parts($invoices_oldest_first, $amount) as $part) {
+            $season = self::clean_season($part['season']);
+            if ($season === '') {
+                return null;
+            }
+            $key = 's' . $season; // never a numeric array key
+            if (!isset($cents[$key])) {
+                $cents[$key] = 0;
+            }
+            $cents[$key] += (int) round(floatval($part['amount']) * 100);
+        }
+        if (empty($cents)) {
+            return null;
+        }
+        // Whole cents that add up to the amount the notice names.
+        $want = (int) round(floatval($amount) * 100);
+        $gap = $want - array_sum($cents);
+        if ($gap !== 0) {
+            end($cents);
+            $last = key($cents);
+            $cents[$last] += $gap;
+        }
+        $lines = array();
+        foreach ($cents as $key => $c) {
+            if ($c <= 0) {
+                return null;
+            }
+            $lines[] = array('amount' => round($c / 100, 2), 'season' => substr($key, 1));
+        }
+        return $lines;
+    }
+
+    /** A season that is a plain four-digit year (TeamOversight_Line_Year::clean_year()), else ''. */
+    private static function clean_season($value) {
+        $value = is_scalar($value) ? (string) $value : '';
+        if (class_exists('TeamOversight_Line_Year')) {
+            return TeamOversight_Line_Year::clean_year($value);
+        }
+        return preg_match('/^(19|20|21)\d{2}$/D', $value) ? $value : '';
     }
 
     /**
@@ -2119,6 +2268,60 @@ class TeamOversight_Payments {
         return (bool) $added;
     }
 
+    /**
+     * 2.3.2: a general fee payment as one fee payment line PER SEASON.
+     * $parts: each array(amount, season), oldest season first (as
+     * season_lines() gives them). Every fee payment line already in the cart
+     * is removed once, then each part is added with the cart data
+     * {user_id, amount, season} (each season's data gives its own cart line,
+     * so the product stays sold individually). On any failure the lines it
+     * added are removed again and it returns false; true when all are in.
+     * The deposit keeps add_fee_payment_to_cart() (one line).
+     */
+    public static function add_fee_payments_to_cart($user, array $parts) {
+        $product = self::get_payment_product();
+        if (!$product || !function_exists('WC') || !is_object($user) || empty($parts)) {
+            return false;
+        }
+
+        if (WC()->cart === null && function_exists('wc_load_cart')) {
+            wc_load_cart();
+        }
+        if (WC()->cart === null) {
+            return false;
+        }
+
+        foreach (WC()->cart->get_cart() as $key => $item) {
+            if (!empty($item['murvc_fee_payment'])) {
+                WC()->cart->remove_cart_item($key);
+            }
+        }
+
+        $added = array();
+        foreach ($parts as $part) {
+            $amount = (is_array($part) && isset($part['amount'])) ? round(floatval($part['amount']), 2) : 0;
+            $season = (is_array($part) && isset($part['season'])) ? (string) $part['season'] : '';
+            $key = false;
+            if ($amount > 0 && self::clean_season($season) !== '') {
+                $key = WC()->cart->add_to_cart($product->get_id(), 1, 0, array(), array(
+                    'murvc_fee_payment' => array(
+                        'user_id' => $user->ID,
+                        'amount' => $amount,
+                        'season' => $season,
+                    ),
+                ));
+            }
+            if (!$key) {
+                foreach ($added as $done) {
+                    WC()->cart->remove_cart_item($done);
+                }
+                return false;
+            }
+            $added[] = $key;
+        }
+        return true;
+    }
+
     public function apply_cart_payment_amount($cart) {
         if (!is_object($cart)) {
             return;
@@ -2139,6 +2342,9 @@ class TeamOversight_Payments {
                 $season = isset($line['season']) ? (string) $line['season'] : '';
                 $team = isset($line['team']) ? (string) $line['team'] : '';
                 $applies_to = 'Deposit for your ' . $season . ' offer' . ($team !== '' ? ': ' . (class_exists('TeamOversight_Offers') ? TeamOversight_Offers::team_name($season, $team) : $team) : '');
+            } elseif (isset($line['season']) && self::clean_season($line['season']) !== '') {
+                // 2.3.2: one line per season.
+                $applies_to = self::clean_season($line['season']) . ' club fees';
             }
             $item_data[] = array(
                 'key' => 'Applies to',
@@ -2161,8 +2367,130 @@ class TeamOversight_Payments {
                 $item->add_meta_data('_murvc_fee_payment_invoice', isset($line['invoice_id']) ? intval($line['invoice_id']) : 0, true);
                 $item->add_meta_data('_murvc_fee_payment_season', isset($line['season']) ? (string) $line['season'] : '', true);
                 $item->add_meta_data('_murvc_fee_payment_expected', isset($line['expected']) ? number_format((float) $line['expected'], 2, '.', '') : '', true);
+                // 2.3.2: named as a deposit whatever the payment product is
+                // called; TeamOversight_Line_Year puts the season in front
+                // after this (priority 90).
+                $item->set_name(self::DEPOSIT_LINE_NAME);
+            } elseif (isset($line['season']) && self::clean_season($line['season']) !== '') {
+                // 2.3.2: a general line for one season's fees, applied only
+                // to that season when paid (handle_payment_order()).
+                $item->add_meta_data('_murvc_fee_payment_season', self::clean_season($line['season']), true);
             }
         }
+    }
+
+    /**
+     * 2.3.2: the year of a fee payment order line for TeamOversight_Line_Year
+     * (its FILTER; added once by its register_hooks()). A deposit and a
+     * general line with a season: that season. A general line without one
+     * (a cart from before 2.3.2): only when plan_parts() over the payer's
+     * invoices now covers exactly one season, that season; otherwise none.
+     * Any other line, or a year another plugin already gave: $year as it is.
+     */
+    public static function line_year($year, $item = null, $values = array(), $order = null) {
+        if (is_scalar($year) && (string) $year !== '') {
+            return $year;
+        }
+        try {
+            if (!($item instanceof WC_Order_Item_Product)) {
+                return $year;
+            }
+            $line = (is_array($values) && !empty($values['murvc_fee_payment']) && is_array($values['murvc_fee_payment'])) ? $values['murvc_fee_payment'] : null;
+            $payer_id = ($line !== null && isset($line['user_id'])) ? intval($line['user_id']) : intval($item->get_meta('_murvc_fee_payment_user', true));
+            if ($line === null && $payer_id <= 0) {
+                return $year; // not a fee payment line
+            }
+            $season = ($line !== null && isset($line['season'])) ? self::clean_season($line['season']) : '';
+            if ($season === '') {
+                $season = self::clean_season($item->get_meta('_murvc_fee_payment_season', true));
+            }
+            if ($season !== '') {
+                return $season;
+            }
+            $purpose = ($line !== null && isset($line['purpose'])) ? (string) $line['purpose'] : (string) $item->get_meta('_murvc_fee_payment_purpose', true);
+            if ($purpose === 'deposit' || $payer_id <= 0) {
+                return $year;
+            }
+            $payer = get_userdata($payer_id);
+            if (!$payer) {
+                return $year;
+            }
+            $amount = ($line !== null && isset($line['amount']))
+                ? round(floatval($line['amount']), 2)
+                : round(floatval($item->get_total()) + floatval($item->get_total_tax()), 2);
+            if ($amount <= 0) {
+                return $year;
+            }
+            $seasons = array();
+            foreach (self::plan_parts(array_reverse(self::get_user_invoices($payer)), $amount) as $part) {
+                $seasons[(string) $part['season']] = true;
+            }
+            if (count($seasons) === 1) {
+                reset($seasons);
+                $only = self::clean_season((string) key($seasons));
+                if ($only !== '') {
+                    return $only;
+                }
+            }
+        } catch (Throwable $e) {
+            return $year;
+        }
+        return $year;
+    }
+
+    /** 2.3.2: the product screen's words for the payment product (TeamOversight_Line_Year's RULE_FILTER). */
+    public static function line_year_rule($words, $product_id = 0) {
+        if (is_scalar($words) && (string) $words !== '') {
+            return $words;
+        }
+        $product_id = intval($product_id);
+        $payment_product_id = intval(get_option(self::PAYMENT_PRODUCT_OPTION));
+        if ($product_id > 0 && $payment_product_id > 0
+            && ($product_id === $payment_product_id || intval(wp_get_post_parent_id($payment_product_id)) === $product_id)) {
+            return 'the season of the offer or invoices it pays (set by Club Manager)';
+        }
+        return $words;
+    }
+
+    /**
+     * 2.3.2: TeamOversight_Memberships' LINE_WINDOW_FILTER for a fee
+     * payment line. Every fee payment line grants a membership through its
+     * product (one grant per line); a payment now split into one line per
+     * season must still grant once per order, as one line did. So a fee
+     * payment line with an EARLIER fee payment line in the same order gives
+     * no grant (false). Any answer already given is left alone, and any other
+     * product is never answered for.
+     */
+    public static function line_grant_window($window, $item = null, $order = null, $mapping = null, $start = '') {
+        if ($window !== null) {
+            return $window;
+        }
+        try {
+            if (!($item instanceof WC_Order_Item_Product) || !is_object($order) || !method_exists($order, 'get_items')) {
+                return $window;
+            }
+            $payment_product_id = intval(get_option(self::PAYMENT_PRODUCT_OPTION));
+            if ($payment_product_id <= 0 || !self::is_payment_line($item, $payment_product_id)) {
+                return $window;
+            }
+            $this_id = intval($item->get_id());
+            foreach ($order->get_items() as $other_id => $other) {
+                if (intval($other_id) === $this_id) {
+                    break;
+                }
+                if ($other instanceof WC_Order_Item_Product && self::is_payment_line($other, $payment_product_id)) {
+                    return false;
+                }
+            }
+        } catch (Throwable $e) {
+            return $window;
+        }
+        return $window;
+    }
+
+    /** A line of the payment product (its product or its variation). */
+    private static function is_payment_line($item, $payment_product_id) {
+        return in_array(intval($payment_product_id), array(intval($item->get_product_id()), intval($item->get_variation_id())), true);
     }
 
     /** The payment product is one line of the chosen amount: quantity 2 would charge it twice. */
@@ -2185,6 +2513,17 @@ class TeamOversight_Payments {
      * carry the order id with a note naming the item. Anything paid above
      * the balance goes on the newest invoice, where it shows as credit.
      * Money that can't go in the ledger is logged as an unapplied payment.
+     *
+     * 2.3.2: a general line carrying _murvc_fee_payment_season (one line per
+     * season, named with that season at checkout) is applied ONLY to that
+     * season's invoices, oldest first (plan_parts()); anything over what the
+     * season owes now stays as credit on that season's newest invoice (the
+     * treasurer moves it by hand if it belongs elsewhere), and with no invoice
+     * for the season the line is flagged unapplied and other seasons are left
+     * alone. So the year in the line's name always matches where the ledger
+     * put the money. A general line without the meta (a cart from before
+     * 2.3.2, or a bare purchase) keeps the oldest-first path over every
+     * season exactly as before; a deposit is unchanged.
      */
     public function handle_payment_order($order_id) {
         if (!function_exists('wc_get_order')) {
@@ -2227,6 +2566,7 @@ class TeamOversight_Payments {
             // allocation below. Without the offers code, or if it finds
             // nothing sensible, it has no parts and is flagged unapplied.
             $is_deposit = (string) $item->get_meta('_murvc_fee_payment_purpose') === 'deposit';
+            $line_season = $is_deposit ? '' : (string) $item->get_meta('_murvc_fee_payment_season');
             if ($is_deposit) {
                 $parts = array();
                 if (class_exists('TeamOversight_Offers')) {
@@ -2240,30 +2580,18 @@ class TeamOversight_Payments {
                 }
             } else {
                 $invoices = $payer ? array_reverse(self::get_user_invoices($payer)) : array(); // oldest season first
-
-                // Work out every part before writing any.
-                $remaining = $amount;
-                $parts = array();
-                foreach ($invoices as $invoice) {
-                    if ($remaining <= 0) {
-                        break;
-                    }
-                    $outstanding = floatval($invoice->outstanding_amount);
-                    if ($outstanding <= 0) {
-                        continue;
-                    }
-
-                    $applied = min($remaining, $outstanding);
-                    $parts[] = array('invoice_id' => $invoice->id, 'amount' => $applied, 'over' => false);
-                    $remaining = round($remaining - $applied, 2);
+                if ($line_season !== '') {
+                    // 2.3.2: a season line: that season's invoices only, in the same order.
+                    $invoices = array_values(array_filter($invoices, function ($invoice) use ($line_season) {
+                        return (string) $invoice->season === $line_season;
+                    }));
                 }
-                // Paid more than is owed (e.g. a cart left over from before a
-                // cash payment or fee change): keep it on the newest invoice,
-                // as credit for the treasurer to offset or refund.
-                if ($remaining >= 0.005 && !empty($invoices)) {
-                    $newest = end($invoices);
-                    $parts[] = array('invoice_id' => $newest->id, 'amount' => $remaining, 'over' => true);
-                }
+
+                // Work out every part before writing any. Paid more than is
+                // owed (e.g. a cart left over from before a cash payment or
+                // fee change): the rest stays on the newest invoice, as
+                // credit for the treasurer to offset or refund.
+                $parts = self::plan_parts($invoices, $amount);
             }
 
             if (empty($parts)) {
@@ -2274,7 +2602,11 @@ class TeamOversight_Payments {
                         'Online fee payment (order #' . intval($order_id) . ') not applied — '
                             . ($is_deposit
                                 ? 'a deposit for a ' . (string) $item->get_meta('_murvc_fee_payment_season') . ' offer, and no invoice for that season and player could be found or made (older balances were left alone)'
-                                : ($payer ? 'no fee invoice on record' : 'the member account no longer exists'))
+                                : (!$payer
+                                    ? 'the member account no longer exists'
+                                    : ($line_season !== ''
+                                        ? 'a payment for ' . $line_season . ' club fees, and no ' . $line_season . ' fee invoice on record for this member (other seasons were left alone)'
+                                        : 'no fee invoice on record')))
                             . '; offset or refund it',
                         array('user_id' => $payer_id, 'amount' => $amount)
                     );

@@ -2042,6 +2042,59 @@ class TeamOversight_Trials {
     }
 
     /**
+     * 2.3.2: the year of a trial fee order line for TeamOversight_Line_Year
+     * (its FILTER): the season of the line's trial application, for the full
+     * fee, the YSL fee and the top-up alike ("2027 Trial Fee - Full"). The
+     * application from the cart line, else the line's own
+     * _murvc_trial_application_id. Static and added once by
+     * TeamOversight_Line_Year::register_hooks(), never from the constructor
+     * (other code constructs this class just to read the fee product).
+     * Any other line, or a year another plugin already gave: $year as it is.
+     */
+    public static function line_year($year, $item = null, $values = array(), $order = null) {
+        if (is_scalar($year) && (string) $year !== '') {
+            return $year;
+        }
+        try {
+            $application_id = (is_array($values) && !empty($values['murvc_trial_application_id'])) ? intval($values['murvc_trial_application_id']) : 0;
+            if ($application_id <= 0 && is_object($item) && method_exists($item, 'get_meta')) {
+                $application_id = intval($item->get_meta('_murvc_trial_application_id', true));
+            }
+            if ($application_id <= 0 || !class_exists('TeamOversight_Line_Year')) {
+                return $year;
+            }
+            global $wpdb;
+            $season = $wpdb->get_var($wpdb->prepare("SELECT season FROM {$wpdb->prefix}trial_applications WHERE id = %d", $application_id));
+            $clean = TeamOversight_Line_Year::clean_year(is_scalar($season) ? (string) $season : '');
+            return $clean !== '' ? $clean : $year;
+        } catch (Throwable $e) {
+            return $year;
+        }
+    }
+
+    /**
+     * 2.3.2: the product screen's words for the trial fee products (each
+     * option holds a simple product or a variation; a variation's parent is
+     * the product edited) for TeamOversight_Line_Year's RULE_FILTER.
+     */
+    public static function line_year_rule($words, $product_id = 0) {
+        if (is_scalar($words) && (string) $words !== '') {
+            return $words;
+        }
+        $product_id = intval($product_id);
+        if ($product_id <= 0) {
+            return $words;
+        }
+        foreach (array(self::FEE_PRODUCT_OPTION, self::YSL_FEE_PRODUCT_OPTION) as $option) {
+            $fee_id = intval(get_option($option));
+            if ($fee_id > 0 && ($fee_id === $product_id || intval(wp_get_post_parent_id($fee_id)) === $product_id)) {
+                return 'the trial application\'s season (set by Club Manager)';
+            }
+        }
+        return $words;
+    }
+
+    /**
      * Paid order containing a trial fee -> application becomes reviewable.
      */
     public function handle_trial_payment($order_id) {

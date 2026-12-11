@@ -2,7 +2,7 @@
 /**
  * Plugin Name: MURVC Club Manager
  * Description: MURVC club management: membership tiers and reporting (Club Membership), VVL trials, selections, assignments, fees and readiness (VVL Oversight), casual program attendance (Club Programs), coach profiles (Coaches), the club's policies and AGM papers (Club documents), and the Keep it up volleyball game with its members' leaderboard.
- * Version: 2.3.1
+ * Version: 2.3.2
  * Author: MURVC
  * Requires at least: 5.0
  * Requires PHP: 7.4
@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('TEAM_OVERSIGHT_VERSION', '2.3.1');
+define('TEAM_OVERSIGHT_VERSION', '2.3.2');
 define('TEAM_OVERSIGHT_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('TEAM_OVERSIGHT_PLUGIN_URL', plugin_dir_url(__FILE__));
 
@@ -337,6 +337,8 @@ function team_oversight_init() {
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-database.php';
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-log.php';
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-email.php';
+    // 2.3.2: order lines named with the year they are for (the checkout hook, the rules, the product's Revenue year field).
+    require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-line-year.php';
     // 2.0.5: copies of club emails to a member's extra addresses (send()'s copies, the UM form check, the heads-up,
     // the stop page).
     require_once TEAM_OVERSIGHT_PLUGIN_DIR . 'includes/class-email-copies.php';
@@ -518,6 +520,9 @@ function team_oversight_init() {
     TeamOversight_Program_Sessions::register_hooks();
     // 1.86.0: the Book page, the cart and checkout rules, the order-pay rule, the product page forward and the refund helper; it adds its hooks once, statically.
     TeamOversight_Program_Booking::register_hooks();
+    // 2.3.2: order lines named with their year at checkout, the Revenue year field, and Club Manager's answers for its fee
+    // payment, deposit and trial fee lines (Club Programs adds its own above); static and added once.
+    TeamOversight_Line_Year::register_hooks();
     // 1.99.8: a member sent to confirm their profile for the year comes back to the page they asked for; added once.
     TeamOversight_Way_Back::register_hooks();
     // 2.1.0: the venue list's admin-post handler; the calendar's feed, page, settings and cache drops; the Club Programs

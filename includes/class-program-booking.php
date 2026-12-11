@@ -167,6 +167,11 @@ class TeamOversight_Program_Booking {
         // The order (3.8, 4.7.5).
         add_action('woocommerce_checkout_create_order_line_item', array(__CLASS__, 'order_line_meta'), 20, 4);
         add_filter('woocommerce_get_order_item_totals', array(__CLASS__, 'order_totals_row'), 10, 3);
+        // 2.3.2: a session line's year (its session's date) for the order line's name, and the product screen's words.
+        if (class_exists('TeamOversight_Line_Year')) {
+            add_filter(TeamOversight_Line_Year::FILTER, array(__CLASS__, 'line_year'), 10, 4);
+            add_filter(TeamOversight_Line_Year::RULE_FILTER, array(__CLASS__, 'line_year_rule'), 10, 2);
+        }
         // Paying an unpaid order later (4.10). Never woocommerce_order_needs_payment (see the class comment).
         add_filter('woocommerce_my_account_my_orders_actions', array(__CLASS__, 'account_actions'), 10, 2);
         add_filter('woocommerce_pay_order_button_html', array(__CLASS__, 'pay_button_html'), 10, 1);
@@ -3623,6 +3628,86 @@ class TeamOversight_Program_Booking {
                 $order->update_meta_data(self::ORDER_TIERS_META, $stored);
             }
         }
+    }
+
+    /**
+     * 2.3.2: the year of a Club Programs session line for
+     * TeamOversight_Line_Year (its FILTER): only for a session product (one
+     * of a program's products, or one made by Club Manager,
+     * _murvc_session_product), the year of the line's session date
+     * (line_session_date(): its own, else its variation's); for a month
+     * product, the year in the line's month; else $year as it is ("2027
+     * Junior Academy - Sun 24 Jan 2027, 5:00pm - 7:00pm"). A year another
+     * plugin already gave is returned as it is.
+     */
+    public static function line_year($year, $item = null, $values = array(), $order = null) {
+        if (is_scalar($year) && (string) $year !== '') {
+            return $year;
+        }
+        try {
+            if (!($item instanceof WC_Order_Item_Product)) {
+                return $year;
+            }
+            $product_id = intval($item->get_product_id());
+            if ($product_id <= 0) {
+                return $year;
+            }
+            $entry = class_exists('TeamOversight_Program_Sessions') ? TeamOversight_Program_Sessions::program_of_product($product_id) : null;
+            if ($entry === null && (string) get_post_meta($product_id, '_murvc_session_product', true) !== '1') {
+                return $year;
+            }
+            $date = self::line_session_date($item);
+            if ($date !== '') {
+                return substr($date, 0, 4);
+            }
+            if (is_array($entry) && isset($entry['kind']) && $entry['kind'] === 'month') {
+                $found = self::line_month_year($item);
+                if ($found !== '') {
+                    return $found;
+                }
+            }
+        } catch (Throwable $e) {
+            return $year;
+        }
+        return $year;
+    }
+
+    /** The year in a month line's month ("October 2026", or a month term's slug), from the line, else its variation; ''. */
+    private static function line_month_year($item) {
+        $labels = array((string) $item->get_meta('month', true), (string) $item->get_meta('pa_month', true));
+        $vid = intval($item->get_variation_id());
+        if ($vid > 0) {
+            $labels[] = (string) get_post_meta($vid, 'attribute_month', true);
+            $labels[] = (string) get_post_meta($vid, 'attribute_pa_month', true);
+        }
+        foreach ($labels as $label) {
+            if (preg_match('/(?<!\d)((?:19|20|21)\d{2})(?!\d)/', $label, $m)) {
+                return $m[1];
+            }
+        }
+        return '';
+    }
+
+    /**
+     * 2.3.2: the product screen's words for a session product
+     * (TeamOversight_Line_Year's RULE_FILTER): a product made by Club
+     * Manager, or a program's dated or month product. A program's older
+     * product whose lines carry neither keeps the Revenue year field.
+     */
+    public static function line_year_rule($words, $product_id = 0) {
+        if (is_scalar($words) && (string) $words !== '') {
+            return $words;
+        }
+        $product_id = intval($product_id);
+        if ($product_id <= 0) {
+            return $words;
+        }
+        $entry = class_exists('TeamOversight_Program_Sessions') ? TeamOversight_Program_Sessions::program_of_product($product_id) : null;
+        if ((string) get_post_meta($product_id, '_murvc_session_product', true) === '1'
+            || (is_array($entry) && isset($entry['kind']) && in_array((string) $entry['kind'], array('dated', 'month'), true))) {
+            return 'each session\'s date (set by Club Programs)';
+        }
+        return $words;
     }
 
     /**

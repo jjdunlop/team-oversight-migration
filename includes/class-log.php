@@ -61,6 +61,9 @@ class TeamOversight_Log {
                 'fee_cover' => 'Fee covered by the club',
                 // 1.91.0: club transfer limits changed, an exception allowed or removed.
                 'transfer_limits' => 'Club transfer limits',
+                // 2.3.2: a product's Revenue year changed, and an order line that couldn't be named with its year at
+                // checkout (at most one line a request; the order still went through).
+                'revenue_year' => 'Order line year',
             ),
             'membership' => array(
                 'membership_granted' => 'Granted',
