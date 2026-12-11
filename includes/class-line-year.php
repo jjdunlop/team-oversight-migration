@@ -138,8 +138,8 @@ class TeamOversight_Line_Year {
      * for a variation the part before the first ' - ', else the whole name;
      * the tail (a session's date label, a variation's options) is never
      * touched. In the head only, a standalone token equal to THIS year, bare
-     * or in brackets, not next to a letter, a digit, '/', '.' or '-', is
-     * taken out; runs of spaces become one and spaces, ' -:,' and en or em
+     * or in brackets, not next to a letter, a digit, '/', '.', '-' or an en
+     * or em dash, is taken out; runs of spaces become one and spaces, ' -:,' and en or em
      * dashes are trimmed from its ends. A head that would be left empty is
      * kept as it was. A year that isn't clean, or an empty name, changes
      * nothing.

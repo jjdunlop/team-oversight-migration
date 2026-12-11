@@ -2736,12 +2736,15 @@ class TeamOversight_Payments {
     /**
      * 2.3.2: an order can hold a recorded fee line and an unapplied one (one
      * season line recorded, another flagged because its season had no
-     * invoice). For the refund and cancel alerts: a sentence naming the
-     * unapplied lines among $item_ids, so the treasurer leaves them out of
-     * any negative payment ('' when none of them was flagged).
+     * invoice). For the refund and cancel alerts, the unapplied lines among
+     * $item_ids: 'list' ('$40.00 for 2027 club fees', joined with 'and'),
+     * 'cents' (their sum) and 'n' (how many; 0 when none was flagged). Each
+     * line's amount is $amounts[ID] when given (what an itemised refund
+     * returned on it), else the line's total; a line at $0.00 is left out.
      */
-    private static function describe_unapplied_items($fee_items, $item_ids) {
+    private static function unapplied_items($fee_items, $item_ids, $amounts = null) {
         $parts = array();
+        $cents = 0;
         foreach ($item_ids as $item_id) {
             if (!isset($fee_items[$item_id])) {
                 continue;
@@ -2750,20 +2753,40 @@ class TeamOversight_Payments {
             if (!$item->get_meta('_murvc_fee_payment_unapplied')) {
                 continue;
             }
+            $amount = (is_array($amounts) && isset($amounts[$item_id]))
+                ? floatval($amounts[$item_id])
+                : floatval($item->get_total()) + floatval($item->get_total_tax());
+            $line_cents = (int) round(abs($amount) * 100);
+            if ($line_cents <= 0) {
+                continue;
+            }
+            $cents += $line_cents;
             $season = self::clean_season($item->get_meta('_murvc_fee_payment_season'));
             $what = (string) $item->get_meta('_murvc_fee_payment_purpose') === 'deposit'
                 ? ($season !== '' ? 'a ' . $season . ' deposit' : 'a deposit')
                 : ($season !== '' ? $season . ' club fees' : 'club fees');
-            $parts[] = '$' . number_format(floatval($item->get_total()) + floatval($item->get_total_tax()), 2) . ' for ' . $what;
-        }
-        if (empty($parts)) {
-            return '';
+            $parts[] = '$' . number_format($line_cents / 100, 2) . ' for ' . $what;
         }
         $list = count($parts) > 1
             ? implode(', ', array_slice($parts, 0, -1)) . ' and ' . end($parts)
-            : $parts[0];
-        return ' ' . $list . (count($parts) > 1 ? ' were' : ' was') . ' logged as unapplied and never recorded, so leave '
-            . (count($parts) > 1 ? 'them' : 'it') . ' out of any negative payment.';
+            : (empty($parts) ? '' : $parts[0]);
+        return array('list' => $list, 'cents' => $cents, 'n' => count($parts));
+    }
+
+    /**
+     * 2.3.2: what follows the unapplied lines in the refund and cancel alerts
+     * (' was logged as unapplied, so the plugin never recorded it: leave it
+     * out of the negative payment unless you have since recorded it by
+     * hand.'), with the hand-recorded caveat the all-unapplied alerts carry,
+     * as the unapplied log asked the treasurer to offset or refund it. A
+     * refund typed as an amount can't say how much of it went back, so
+     * $share words that.
+     */
+    private static function unapplied_caveat($n, $share = false) {
+        $it = $n > 1 ? 'them' : 'it';
+        return ($n > 1 ? ' were' : ' was') . ' logged as unapplied, so the plugin never recorded ' . $it . ': leave '
+            . ($share ? 'whatever of ' . $it . ' this refund returned' : $it)
+            . ' out of the negative payment unless you have since recorded ' . $it . ' by hand.';
     }
 
     /**
@@ -2849,8 +2872,9 @@ class TeamOversight_Payments {
                 $itemised = true;
                 $refunded_item_id = intval($refund_item->get_meta('_refunded_item_id'));
                 if (isset($fee_items[$refunded_item_id])) {
-                    $refunded += abs(floatval($refund_item->get_total()) + floatval($refund_item->get_total_tax()));
-                    $refunded_ids[$refunded_item_id] = true;
+                    $line_refund = abs(floatval($refund_item->get_total()) + floatval($refund_item->get_total_tax()));
+                    $refunded += $line_refund;
+                    $refunded_ids[$refunded_item_id] = (isset($refunded_ids[$refunded_item_id]) ? $refunded_ids[$refunded_item_id] : 0.0) + $line_refund;
                 }
             }
             if (!$itemised) {
@@ -2866,16 +2890,27 @@ class TeamOversight_Payments {
 
             // 2.3.2: an itemised refund is described by the lines it names
             // only (an order can hold a line per season now); one typed as an
-            // amount by every fee line of the order, as before.
+            // amount by every fee line of the order, as before. When it also
+            // names an unapplied line, the part that still counts as paid is
+            // named as a figure, as the unapplied part was never recorded.
             $scope = $itemised ? array_keys($refunded_ids) : array_keys($fee_items);
             $recorded = self::describe_order_ledger($order_id, $itemised ? $scope : null);
+            $unapplied = $recorded === '' ? array('n' => 0) : self::unapplied_items($fee_items, $scope, $itemised ? $refunded_ids : null);
             $message = 'Order #' . intval($order_id) . ': $' . number_format($refunded, 2) . ' refunded in WooCommerce'
                 . (!$itemised && $other_products ? ' (not itemised, and the order has other products too: check how much was the fee payment)' : '');
             if ($recorded === '') {
                 $message .= '. Its fee payment was logged as unapplied, so the plugin never recorded it: record only what the club kept, if anything. If you have since recorded it by hand, record a negative payment with Record Payment to match.';
+            } elseif ($unapplied['n'] === 0) {
+                $message .= ', but its fee payment still counts as paid (' . $recorded . '). Record a negative payment with Record Payment to match.';
+            } elseif (!$itemised) {
+                $message .= ', but its fee payment still counts as paid (' . $recorded . '). Record a negative payment with Record Payment to match. The order also holds '
+                    . $unapplied['list'] . ', which' . self::unapplied_caveat($unapplied['n'], true);
             } else {
-                $message .= ', but its fee payment still counts as paid (' . $recorded . '). Record a negative payment with Record Payment to match.'
-                    . self::describe_unapplied_items($fee_items, $scope);
+                $paid_cents = max(0, (int) round($refunded * 100) - $unapplied['cents']);
+                $message .= $paid_cents > 0
+                    ? '. $' . number_format($paid_cents / 100, 2) . ' of it was for fees that still count as paid (' . $recorded . '): record a negative payment of $'
+                        . number_format($paid_cents / 100, 2) . ' with Record Payment to match. The rest, ' . $unapplied['list'] . ',' . self::unapplied_caveat($unapplied['n'])
+                    : '. It was for ' . $unapplied['list'] . ', which' . self::unapplied_caveat($unapplied['n']);
             }
             $message .= self::describe_order_forfeits($order_id);
             TeamOversight_Log::add('payment_refunded', $message, array('user_id' => $fee_items[$first_id]['payer_id'], 'amount' => $refunded));
@@ -2911,12 +2946,20 @@ class TeamOversight_Payments {
             $amount += floatval($fee_item['item']->get_total()) + floatval($fee_item['item']->get_total_tax());
         }
         $recorded = self::describe_order_ledger($order_id);
-        $message = 'Order #' . intval($order_id) . ' was cancelled in WooCommerce after its $' . number_format($amount, 2) . ' fee payment '
-            . ($recorded === ''
-                ? 'was logged as unapplied, so the plugin never recorded it: record it only if the club kept the money. If you have since recorded it by hand and the money went back, record a negative payment with Record Payment to match.'
-                : 'was recorded (' . $recorded . '). It still counts as paid: if the money went back, record a negative payment with Record Payment.'
-                    . self::describe_unapplied_items($fee_items, array_keys($fee_items)))
-            . self::describe_order_forfeits($order_id);
+        $unapplied = $recorded === '' ? array('n' => 0) : self::unapplied_items($fee_items, array_keys($fee_items));
+        $paid_cents = $unapplied['n'] > 0 ? max(0, (int) round($amount * 100) - $unapplied['cents']) : 0;
+        $message = 'Order #' . intval($order_id) . ' was cancelled in WooCommerce after its $' . number_format($amount, 2) . ' fee payment';
+        if ($recorded === '') {
+            $message .= ' was logged as unapplied, so the plugin never recorded it: record it only if the club kept the money. If you have since recorded it by hand and the money went back, record a negative payment with Record Payment to match.';
+        } elseif ($unapplied['n'] === 0) {
+            $message .= ' was recorded (' . $recorded . '). It still counts as paid: if the money went back, record a negative payment with Record Payment.';
+        } else {
+            // 2.3.2: a line per season, one recorded and one unapplied: only
+            // the recorded part is called recorded.
+            $message .= '. $' . number_format($paid_cents / 100, 2) . ' of it was recorded (' . $recorded . ') and still counts as paid: if the money went back, record a negative payment of $'
+                . number_format($paid_cents / 100, 2) . ' with Record Payment. The rest, ' . $unapplied['list'] . ',' . self::unapplied_caveat($unapplied['n']);
+        }
+        $message .= self::describe_order_forfeits($order_id);
         TeamOversight_Log::add('payment_refunded', $message, array('user_id' => $fee_items[$first_id]['payer_id'], 'amount' => $amount));
     }
 
