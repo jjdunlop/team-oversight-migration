@@ -3691,8 +3691,10 @@ class TeamOversight_Program_Booking {
     /**
      * 2.3.2: the product screen's words for a session product
      * (TeamOversight_Line_Year's RULE_FILTER): a product made by Club
-     * Manager, or a program's dated or month product. A program's older
-     * product whose lines carry neither keeps the Revenue year field.
+     * Manager, or a program's dated product. A program's month product keeps
+     * the Revenue year field, which its lines fall back to when the month
+     * names no year (a month that names one still wins), and so does a
+     * program's older date-label product.
      */
     public static function line_year_rule($words, $product_id = 0) {
         if (is_scalar($words) && (string) $words !== '') {
@@ -3704,7 +3706,7 @@ class TeamOversight_Program_Booking {
         }
         $entry = class_exists('TeamOversight_Program_Sessions') ? TeamOversight_Program_Sessions::program_of_product($product_id) : null;
         if ((string) get_post_meta($product_id, '_murvc_session_product', true) === '1'
-            || (is_array($entry) && isset($entry['kind']) && in_array((string) $entry['kind'], array('dated', 'month'), true))) {
+            || (is_array($entry) && isset($entry['kind']) && (string) $entry['kind'] === 'dated')) {
             return 'each session\'s date (set by Club Programs)';
         }
         return $words;

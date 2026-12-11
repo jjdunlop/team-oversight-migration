@@ -174,10 +174,11 @@ class TeamOversight_Line_Year {
 
     /** named()'s step 4 on the head: the year's standalone tokens out, spaces collapsed, the ends trimmed. */
     private static function strip_year($head, $year) {
-        // Not next to these: a letter, a digit, '/', '.' or '-'. A bare year is
+        // Not next to these: a letter, a digit, '/', '.', '-' or an en or em dash
+        // ('Camp 2026–27' keeps its range). A bare year is
         // also not next to a bracket (that is the bracketed form, or a bracket
         // holding more words, which is left alone).
-        $edge = '\p{L}\p{N}\/.\-';
+        $edge = '\p{L}\p{N}\/.\-\x{2013}\x{2014}';
         $pattern = '/(?<![' . $edge . '])(?:\(\s*' . $year . '\s*\)|\[\s*' . $year . '\s*\])(?![' . $edge . '])'
             . '|(?<![' . $edge . '\(\[])' . $year . '(?![' . $edge . '\)\]])/u';
         $out = preg_replace($pattern, '', $head);

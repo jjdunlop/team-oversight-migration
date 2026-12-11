@@ -2691,24 +2691,79 @@ class TeamOversight_Payments {
         return $items;
     }
 
-    /** What an order put in the ledger, by season: "2026 fees $100.00, 2027 fees $50.00" ('' for nothing). */
-    private static function describe_order_ledger($order_id) {
+    /**
+     * What an order put in the ledger, by season: "2026 fees $100.00, 2027
+     * fees $50.00" ('' for nothing). 2.3.2: with $item_ids, only what those
+     * order lines put there: each line's claim row (order_item_id) and its
+     * later parts, whose notes end "order item #ID" ("Part 2 of 3 of order
+     * item #ID", "Overpayment, order item #ID", a deposit's own words).
+     */
+    private static function describe_order_ledger($order_id, $item_ids = null) {
         global $wpdb;
+
+        $where = '';
+        $args = array($order_id);
+        if (is_array($item_ids)) {
+            $item_ids = array_values(array_filter(array_map('intval', $item_ids)));
+            if (empty($item_ids)) {
+                return '';
+            }
+            $match = array();
+            foreach ($item_ids as $item_id) {
+                $match[] = 'p.order_item_id = %d OR p.note LIKE %s';
+                $args[] = $item_id;
+                $args[] = '%' . $wpdb->esc_like('order item #' . $item_id);
+            }
+            $where = ' AND (' . implode(' OR ', $match) . ')';
+        }
 
         $rows = $wpdb->get_results($wpdb->prepare("
             SELECT i.season, SUM(p.amount) AS amount
             FROM {$wpdb->prefix}team_invoice_payments p
             LEFT JOIN {$wpdb->prefix}team_invoices i ON i.id = p.invoice_id
-            WHERE p.order_id = %d AND p.source = 'online'
+            WHERE p.order_id = %d AND p.source = 'online'{$where}
             GROUP BY i.season
             ORDER BY i.season
-        ", $order_id));
+        ", $args));
 
         $parts = array();
         foreach ($rows as $row) {
             $parts[] = ($row->season !== null ? $row->season . ' fees ' : '') . '$' . number_format(floatval($row->amount), 2);
         }
         return implode(', ', $parts);
+    }
+
+    /**
+     * 2.3.2: an order can hold a recorded fee line and an unapplied one (one
+     * season line recorded, another flagged because its season had no
+     * invoice). For the refund and cancel alerts: a sentence naming the
+     * unapplied lines among $item_ids, so the treasurer leaves them out of
+     * any negative payment ('' when none of them was flagged).
+     */
+    private static function describe_unapplied_items($fee_items, $item_ids) {
+        $parts = array();
+        foreach ($item_ids as $item_id) {
+            if (!isset($fee_items[$item_id])) {
+                continue;
+            }
+            $item = $fee_items[$item_id]['item'];
+            if (!$item->get_meta('_murvc_fee_payment_unapplied')) {
+                continue;
+            }
+            $season = self::clean_season($item->get_meta('_murvc_fee_payment_season'));
+            $what = (string) $item->get_meta('_murvc_fee_payment_purpose') === 'deposit'
+                ? ($season !== '' ? 'a ' . $season . ' deposit' : 'a deposit')
+                : ($season !== '' ? $season . ' club fees' : 'club fees');
+            $parts[] = '$' . number_format(floatval($item->get_total()) + floatval($item->get_total_tax()), 2) . ' for ' . $what;
+        }
+        if (empty($parts)) {
+            return '';
+        }
+        $list = count($parts) > 1
+            ? implode(', ', array_slice($parts, 0, -1)) . ' and ' . end($parts)
+            : $parts[0];
+        return ' ' . $list . (count($parts) > 1 ? ' were' : ' was') . ' logged as unapplied and never recorded, so leave '
+            . (count($parts) > 1 ? 'them' : 'it') . ' out of any negative payment.';
     }
 
     /**
@@ -2789,10 +2844,13 @@ class TeamOversight_Payments {
             // counts, flagged when the order held other products too.
             $refunded = 0.0;
             $itemised = false;
+            $refunded_ids = array();
             foreach ($refund->get_items() as $refund_item) {
                 $itemised = true;
-                if (isset($fee_items[intval($refund_item->get_meta('_refunded_item_id'))])) {
+                $refunded_item_id = intval($refund_item->get_meta('_refunded_item_id'));
+                if (isset($fee_items[$refunded_item_id])) {
                     $refunded += abs(floatval($refund_item->get_total()) + floatval($refund_item->get_total_tax()));
+                    $refunded_ids[$refunded_item_id] = true;
                 }
             }
             if (!$itemised) {
@@ -2806,13 +2864,18 @@ class TeamOversight_Payments {
                 continue; // already alerted
             }
 
-            $recorded = self::describe_order_ledger($order_id);
+            // 2.3.2: an itemised refund is described by the lines it names
+            // only (an order can hold a line per season now); one typed as an
+            // amount by every fee line of the order, as before.
+            $scope = $itemised ? array_keys($refunded_ids) : array_keys($fee_items);
+            $recorded = self::describe_order_ledger($order_id, $itemised ? $scope : null);
             $message = 'Order #' . intval($order_id) . ': $' . number_format($refunded, 2) . ' refunded in WooCommerce'
                 . (!$itemised && $other_products ? ' (not itemised, and the order has other products too: check how much was the fee payment)' : '');
             if ($recorded === '') {
                 $message .= '. Its fee payment was logged as unapplied, so the plugin never recorded it: record only what the club kept, if anything. If you have since recorded it by hand, record a negative payment with Record Payment to match.';
             } else {
-                $message .= ', but its fee payment still counts as paid (' . $recorded . '). Record a negative payment with Record Payment to match.';
+                $message .= ', but its fee payment still counts as paid (' . $recorded . '). Record a negative payment with Record Payment to match.'
+                    . self::describe_unapplied_items($fee_items, $scope);
             }
             $message .= self::describe_order_forfeits($order_id);
             TeamOversight_Log::add('payment_refunded', $message, array('user_id' => $fee_items[$first_id]['payer_id'], 'amount' => $refunded));
@@ -2851,7 +2914,8 @@ class TeamOversight_Payments {
         $message = 'Order #' . intval($order_id) . ' was cancelled in WooCommerce after its $' . number_format($amount, 2) . ' fee payment '
             . ($recorded === ''
                 ? 'was logged as unapplied, so the plugin never recorded it: record it only if the club kept the money. If you have since recorded it by hand and the money went back, record a negative payment with Record Payment to match.'
-                : 'was recorded (' . $recorded . '). It still counts as paid: if the money went back, record a negative payment with Record Payment.')
+                : 'was recorded (' . $recorded . '). It still counts as paid: if the money went back, record a negative payment with Record Payment.'
+                    . self::describe_unapplied_items($fee_items, array_keys($fee_items)))
             . self::describe_order_forfeits($order_id);
         TeamOversight_Log::add('payment_refunded', $message, array('user_id' => $fee_items[$first_id]['payer_id'], 'amount' => $amount));
     }
